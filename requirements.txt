@@ -1,0 +1,5 @@
+numpy
+SimpleITK
+scikit-image
+trimesh
+pydicom
