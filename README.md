@@ -7,6 +7,7 @@ Ce projet vise à convertir des volumes DICOM en STL osseux, avec une voie d’e
 - `dicom_tools.py` : validation, inspection et chargement des séries DICOM.
 - `ai_tools.py` : détection et exécution de TotalSegmentator, ainsi que validation des masques NIfTI.
 - `stl_tools.py` : conversion du masque vers STL, ouverture dans un visualiseur et seuil HU.
+- `diagnostic_visual.py` : génération des vues DICOM, masque annoté et aperçu STL.
 - `gui_app.py` : interface utilisateur principale et point d’entrée.
 - `diagnostic_pipeline.py` : script de diagnostic pour isoler les problèmes de segmentation.
 
@@ -18,6 +19,10 @@ Ce projet vise à convertir des volumes DICOM en STL osseux, avec une voie d’e
 4. Validation du masque NIfTI généré.
 5. Si l’IA ne donne rien de valide, fallback sur un masque HU spécifique aux os.
 6. Conversion du masque en STL et ouverture du résultat.
+
+Après chaque conversion, trois vues de contrôle sont enregistrées dans
+`sortie/diagnostic_visual/` : le volume DICOM en vues orthogonales, une coupe
+avec le masque et les informations géométriques, puis un aperçu du STL.
 
 ## Contrôle de debug
 

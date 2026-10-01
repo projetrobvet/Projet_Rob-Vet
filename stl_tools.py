@@ -20,19 +20,60 @@ from skimage.measure import marching_cubes
 import trimesh
 
 
-def clean_mask_for_stl(mask: np.ndarray, min_voxels: int = 5000) -> np.ndarray:
-    """Nettoie un masque volumique avant conversion vers STL.
+def debug_mask_selection(mask: np.ndarray, min_voxels: int = 8000) -> dict:
+    """Renvoie les statistiques des composants connexes avant le choix final."""
+    if mask is None or mask.size == 0:
+        return {"components": [], "selected_id": None, "selected_voxels": 0}
 
-    Cette variante est plus stricte et ciblée pour la colonne vertébrale et les formes
-    osseuses principales. Elle élimine les micro-artefacts, les amas trop petits ou trop
-    fragmentés, et préserve le cœur anatomique du masque.
+    binary = (mask > 0).astype(np.uint8)
+    if not np.any(binary):
+        return {"components": [], "selected_id": None, "selected_voxels": 0}
 
-    Args:
-        mask: masque 3D binaire de type uint8/bool.
-        min_voxels: taille minimale d’un composant connexe à conserver.
+    labeled, n_components = ndimage.label(binary)
+    center = np.array(binary.shape) / 2.0
+    components = []
 
-    Returns:
-        Masque nettoyé, binaire et plus stable pour l’export STL.
+    for component_id in range(1, n_components + 1):
+        component = labeled == component_id
+        voxel_count = int(component.sum())
+        coords = np.argwhere(component)
+        centroid = coords.mean(axis=0) if coords.size else np.zeros(3, dtype=float)
+        distance_to_center = float(np.linalg.norm(centroid - center))
+        components.append({
+            "id": component_id,
+            "voxels": voxel_count,
+            "centroid": centroid.tolist(),
+            "distance_to_center": distance_to_center,
+            "kept": voxel_count >= min_voxels,
+        })
+
+    if not components:
+        return {"components": [], "selected_id": None, "selected_voxels": 0}
+
+    sorted_components = sorted(components, key=lambda item: (item["distance_to_center"], -item["voxels"]))
+    selected = None
+    for item in sorted_components:
+        if item["kept"]:
+            selected = item
+            break
+    if selected is None:
+        selected = sorted_components[0]
+
+    return {
+        "components": components,
+        "selected_id": selected["id"],
+        "selected_voxels": selected["voxels"],
+        "selected_centroid": selected["centroid"],
+        "selected_distance": selected["distance_to_center"],
+    }
+
+
+def select_best_bone_component(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
+    """Sélectionne le composant osseux principal le plus robuste.
+
+    La logique priorise le composant le plus volumineux, mais rejette aussi les
+    structures trop éloignées du centre du volume ou trop petites pour être une vraie
+    structure osseuse. Cela limite les artefacts parasites qui créent le rendu cubique.
     """
     if mask is None or mask.size == 0:
         return np.zeros_like(mask, dtype=np.uint8)
@@ -41,34 +82,108 @@ def clean_mask_for_stl(mask: np.ndarray, min_voxels: int = 5000) -> np.ndarray:
     if not np.any(binary):
         return binary
 
-    # 1) suppression des petits artefacts parasites
     labeled, n_components = ndimage.label(binary)
-    component_sizes = np.bincount(labeled.ravel())
-    kept = np.zeros_like(binary, dtype=np.uint8)
+    if n_components <= 1:
+        return binary
+
+    center = np.array(binary.shape) / 2.0
+    candidate_data = []
     for component_id in range(1, n_components + 1):
-        if component_sizes[component_id] >= min_voxels:
-            kept[labeled == component_id] = 1
+        component = labeled == component_id
+        voxel_count = int(component.sum())
+        if voxel_count < min_voxels:
+            continue
 
-    if not np.any(kept):
-        kept = binary
+        coords = np.argwhere(component)
+        if coords.size == 0:
+            continue
+        centroid = coords.mean(axis=0)
+        distance_to_center = np.linalg.norm(centroid - center)
+        candidate_data.append((distance_to_center, voxel_count, component_id))
 
-    # 2) fermeture morphologique légère pour lissser les bords sans écraser la structure
-    kept = ndimage.binary_closing(kept, structure=np.ones((3, 3, 3))).astype(np.uint8)
+    if not candidate_data:
+        return binary
 
-    # 3) garde seulement le composant principal si le masque contient plusieurs masses
-    if np.any(kept):
-        labeled_main, n_labels = ndimage.label(kept)
-        if n_labels > 1:
-            sizes = np.bincount(labeled_main.ravel())
-            main_id = np.argmax(sizes[1:]) + 1
-            selected = (labeled_main == main_id).astype(np.uint8)
-            kept = selected
+    # On préfère le composant principal centré et le plus volumineux.
+    candidate_data.sort(key=lambda item: (item[0], -item[1]))
+    selected_id = candidate_data[0][2]
+    return (labeled == selected_id).astype(np.uint8)
 
-    return kept
+
+def suggest_hu_bounds(volume: sitk.Image) -> tuple[float, float]:
+    """Propose des seuils HU réalistes à partir du volume CT charge."""
+    if volume is None:
+        return 200.0, 3000.0
+
+    array = sitk.GetArrayFromImage(volume)
+    finite = array[np.isfinite(array)]
+    if finite.size == 0:
+        return 200.0, 3000.0
+
+    nonzero = finite[finite != 0]
+    if nonzero.size == 0:
+        return 200.0, 3000.0
+
+    p90 = float(np.percentile(nonzero, 90))
+    p99 = float(np.percentile(nonzero, 99))
+    min_hu = max(150.0, min(350.0, p90 * 0.35))
+    max_hu = max(1500.0, p99 * 1.4)
+    return float(min_hu), float(max_hu)
+
+
+def clean_mask_for_stl(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
+    """Nettoie un masque volumique avant conversion vers STL.
+
+    Cette variante est la plus robuste pour obtenir une forme osseuse moins cubique :
+    - sélection du bon composant osseux,
+    - suppression des artefacts de petite taille,
+    - remplissage des trous internes,
+    - conservation du composant principal,
+    - lissage léger du volume avant la triangulation.
+    """
+    if mask is None or mask.size == 0:
+        return np.zeros_like(mask, dtype=np.uint8)
+
+    binary = (mask > 0).astype(np.uint8)
+    if not np.any(binary):
+        return binary
+
+    debug = debug_mask_selection(binary, min_voxels=min_voxels)
+    if debug.get("selected_id") is not None:
+        print(f"[MASK_DEBUG] selected_component_id={debug['selected_id']} voxels={debug['selected_voxels']} centroid={debug['selected_centroid']} distance={debug['selected_distance']}")
+
+    binary = select_best_bone_component(binary, min_voxels=min_voxels)
+    if not np.any(binary):
+        return binary
+
+    # 1) remplissage des trous internes pour éviter les surfaces brecées
+    binary = ndimage.binary_fill_holes(binary).astype(np.uint8)
+
+    # 2) fermeture puis ouverture légère pour lisser les contours sans écraser la structure
+    binary = ndimage.binary_closing(binary, structure=np.ones((3, 3, 3))).astype(np.uint8)
+    binary = ndimage.binary_opening(binary, structure=np.ones((3, 3, 3))).astype(np.uint8)
+
+    # 3) lissage du volume avant triangulation pour réduire l’aspect voxelisé
+    smoothed = ndimage.gaussian_filter(binary.astype(np.float32), sigma=(0.8, 0.8, 0.8))
+    binary = (smoothed > 0.35).astype(np.uint8)
+
+    # 4) nettoyage final afin de ne conserver que le squelette anatomique principal
+    binary = ndimage.binary_fill_holes(binary).astype(np.uint8)
+    labeled_final, n_final = ndimage.label(binary)
+    if n_final > 1:
+        final_sizes = np.bincount(labeled_final.ravel())
+        if final_sizes.size > 1:
+            main_final_id = np.argmax(final_sizes[1:]) + 1
+            binary = (labeled_final == main_final_id).astype(np.uint8)
+
+    return binary
 
 
 def threshold_segmentation(volume: sitk.Image, min_hu: float = 200.0, max_hu: float = 3000.0) -> np.ndarray:
     """Crée un masque binaire à partir d’un volume CT en utilisant les seuils HU.
+
+    Ce masque est ensuite nettoyé avant l’export STL pour éviter le très fameux rendu
+    cubique ou plan, qui apparaît quand on exporte un volume brut sans sélection anatomique.
 
     Args:
         volume: image médicale chargée par SimpleITK.
@@ -80,14 +195,64 @@ def threshold_segmentation(volume: sitk.Image, min_hu: float = 200.0, max_hu: fl
     """
     array = sitk.GetArrayFromImage(volume)
     mask = (array >= min_hu) & (array <= max_hu)
-    return mask.astype(np.uint8)
+    suggested = suggest_hu_bounds(volume)
+    print(f"[HU_DEBUG] requested=({min_hu}, {max_hu}) suggested=({suggested[0]}, {suggested[1]})")
+    return clean_mask_for_stl(mask.astype(np.uint8))
+
+
+def smooth_mesh_for_stl(mesh: trimesh.Trimesh, iterations: int = 2, alpha: float = 0.5) -> trimesh.Trimesh:
+    """Applique un lissage doux du maillage STL de façon compatible avec trimesh.
+
+    Ce post-traitement réduit les facettes de type voxel en supprimant une partie du
+    caractère cubique du maillage tout en conservant la forme osseuse globale.
+    """
+    if mesh is None or len(mesh.faces) == 0:
+        return mesh
+
+    smoothed = mesh.copy()
+
+    # Paramètres souvent disponibles dans les versions récentes de trimesh.
+    for _ in range(max(1, iterations)):
+        try:
+            if hasattr(trimesh, "smoothing") and hasattr(trimesh.smoothing, "filter_laplacian"):
+                smoothed = trimesh.smoothing.filter_laplacian(smoothed, alpha=alpha, iterations=1)
+                continue
+        except Exception:
+            pass
+
+        try:
+            if hasattr(smoothed, "smooth"):
+                smoothed = smoothed.smooth(steps=1, relaxation=alpha)
+                continue
+        except Exception:
+            pass
+
+        break
+
+    try:
+        # Nettoyage léger sans modifier le volume de façon trop agressive.
+        smoothed.remove_unreferenced_vertices()
+        smoothed.remove_duplicate_faces()
+    except Exception:
+        pass
+
+    try:
+        if hasattr(smoothed, "simplify_quadratic_decimation"):
+            smoothed = smoothed.simplify_quadratic_decimation(percentage=0.95)
+        elif hasattr(smoothed, "simplify_quadric_decimation"):
+            smoothed = smoothed.simplify_quadric_decimation(percentage=0.95)
+    except Exception:
+        pass
+
+    return smoothed
 
 
 def mask_to_stl(mask: np.ndarray, output_path: str | os.PathLike) -> str:
     """Convertit un masque 3D en fichier STL avec ``marching_cubes``.
 
-    Avant export, le masque est nettoyé pour enlever les artefacts parasites qui donnent
-    des surfaces très irrégulières lors du rendu STL.
+    La méthode est conçue pour être plus robuste et plus naturelle visuellement :
+    nettoyage du masque, sélection du composant principal, lissage du volume, puis
+    triangulation sur la représentation lissée et un léger post-traitement du maillage.
 
     Args:
         mask: masque 3D binaire.
@@ -108,8 +273,17 @@ def mask_to_stl(mask: np.ndarray, output_path: str | os.PathLike) -> str:
 
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
-    verts, faces, _, _ = marching_cubes(cleaned.astype(np.float32), level=0.5)
+
+    # Le masque est filtré pour ne garder que le composant osseux principal avant
+    # triangulation, ce qui évite le rendu cubique de volumes parasites.
+    surface = cleaned.astype(np.float32)
+    verts, faces, _, _ = marching_cubes(surface, level=0.5)
+
+    if faces.size == 0 or verts.size == 0:
+        raise ValueError("Le maillage STL généré est vide : la segmentation doit être revue.")
+
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    mesh = smooth_mesh_for_stl(mesh, iterations=2, alpha=0.5)
     mesh.export(str(output))
     return str(output)
 

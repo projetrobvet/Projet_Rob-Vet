@@ -3,3 +3,5 @@ SimpleITK
 scikit-image
 trimesh
 pydicom
+scipy
+matplotlib

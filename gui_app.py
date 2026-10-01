@@ -11,6 +11,7 @@ Il affiche de façon explicite à l’utilisateur :
 from __future__ import annotations
 
 import os
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -18,7 +19,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from ai_tools import debug_ai_outputs, find_valid_ai_mask, run_total_segmentator
 from dicom_tools import debug_dicom_summary, load_volume, validate_dicom_input
-from stl_tools import mask_to_stl, nifti_to_stl, open_visualizer, threshold_segmentation
+from diagnostic_visual import create_diagnostic_views, open_diagnostic_folder
+from stl_tools import mask_to_stl, nifti_to_mask, nifti_to_stl, open_visualizer, threshold_segmentation
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DICOM_DIR = BASE_DIR / "DICOM"
@@ -44,6 +46,8 @@ class App(tk.Tk):
         self.eta_var = tk.StringVar(value="ETA : --")
         self.step_status = []
         self.log_lines = []
+        self._worker = None
+        self._running = False
 
         self._build_ui()
         self._reset_steps()
@@ -103,9 +107,8 @@ class App(tk.Tk):
             row=7, column=3, sticky="e"
         )
 
-        ttk.Button(frame, text="Lancer la conversion", command=self._run_pipeline).grid(
-            row=8, column=0, columnspan=4, pady=(20, 8), sticky="ew"
-        )
+        self.launch_button = ttk.Button(frame, text="Lancer la conversion", command=self._run_pipeline)
+        self.launch_button.grid(row=8, column=0, columnspan=4, pady=(20, 8), sticky="ew")
 
     def _reset_steps(self) -> None:
         """Réinitialise l’état visuel des étapes."""
@@ -175,7 +178,10 @@ class App(tk.Tk):
         return int(max(0.0, remaining_steps * mean_step))
 
     def _run_pipeline(self) -> None:
-        """Lance la chaîne complète DICOM -> STL et affiche toutes les étapes."""
+        """Lance la chaîne complète DICOM -> STL dans un thread séparé."""
+        if self._running:
+            return
+
         dicom_dir = self.entry_dicom.get().strip()
         output_path = self.entry_output.get().strip()
 
@@ -193,94 +199,126 @@ class App(tk.Tk):
         if not output_path:
             output_path = str(DEFAULT_OUTPUT_STL)
 
+        self._running = True
+        self.launch_button.config(state="disabled")
         self._reset_steps()
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", tk.END)
         self.log_text.configure(state="disabled")
         self.log_lines = []
+
+        self._worker = threading.Thread(
+            target=self._pipeline_worker,
+            args=(dicom_dir, output_path, min_hu, max_hu),
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _pipeline_worker(self, dicom_dir: str, output_path: str, min_hu: float, max_hu: float) -> None:
+        """Travail réel du pipeline, hors du thread principal Tkinter."""
         start = time.time()
         total_steps = 5
 
         try:
-            self._set_step(0, "Vérification DICOM", "en cours")
-            self._append_log("[INFO] Début du traitement: vérification du dossier DICOM.")
-            self._set_progress(5, "Vérification du dossier DICOM...", 5)
+            self.after(0, self._set_step, 0, "Vérification DICOM", "en cours")
+            self.after(0, self._append_log, "[INFO] Début du traitement: vérification du dossier DICOM.")
+            self.after(0, self._set_progress, 5, "Vérification du dossier DICOM...", 5)
             if not validate_dicom_input(dicom_dir):
                 raise ValueError("Le dossier ne contient pas de fichiers DICOM exploitables.")
             summary = debug_dicom_summary(dicom_dir)
             print("DICOM SUMMARY:", summary)
-            self._append_log(f"[INFO] DICOM validé: {summary.get('dcm_count')} fichiers, série={summary.get('series_description')}")
-            self._set_step(0, "Vérification DICOM", "ok")
+            self.after(0, self._append_log, f"[INFO] DICOM validé: {summary.get('dcm_count')} fichiers, série={summary.get('series_description')}")
+            self.after(0, self._set_step, 0, "Vérification DICOM", "ok")
 
             elapsed = time.time() - start
-            self._set_step(1, "Chargement CT", "en cours")
-            self._append_log("[INFO] Chargement du volume DICOM en cours.")
-            self._set_progress(20, "Chargement du volume DICOM...", self._estimate_runtime(1, total_steps, elapsed))
+            self.after(0, self._set_step, 1, "Chargement CT", "en cours")
+            self.after(0, self._append_log, "[INFO] Chargement du volume DICOM en cours.")
+            self.after(0, self._set_progress, 20, "Chargement du volume DICOM...", self._estimate_runtime(1, total_steps, elapsed))
             volume = load_volume(dicom_dir)
-            self._append_log("[INFO] Volume CT chargé avec succès.")
-            self._set_step(1, "Chargement CT", "terminé")
+            self.after(0, self._append_log, "[INFO] Volume CT chargé avec succès.")
+            self.after(0, self._set_step, 1, "Chargement CT", "terminé")
 
             elapsed = time.time() - start
-            self._set_step(2, "Segmentation IA", "en cours")
-            self._append_log("[INFO] Tentative de segmentation IA via TotalSegmentator.")
-            self._set_progress(40, "Analyse IA avec TotalSegmentator...", self._estimate_runtime(2, total_steps, elapsed))
+            self.after(0, self._set_step, 2, "Segmentation IA", "en cours")
+            self.after(0, self._append_log, "[INFO] Tentative de segmentation IA via TotalSegmentator.")
+            self.after(0, self._set_progress, 40, "Analyse IA avec TotalSegmentator...", self._estimate_runtime(2, total_steps, elapsed))
             ai_output_dir = DEFAULT_OUTPUT_DIR / "ai_segmentation"
             ai_output_dir.mkdir(parents=True, exist_ok=True)
             ai_output = run_total_segmentator(dicom_dir, ai_output_dir, fast=True, verbose=True)
             print("AI OUTPUT DIR:", ai_output)
-            self._append_log(f"[INFO] Sortie IA détectée: {ai_output}")
+            self.after(0, self._append_log, f"[INFO] Sortie IA détectée: {ai_output}")
 
             if ai_output:
                 debug_info = debug_ai_outputs(ai_output)
                 print("AI DEBUG:", debug_info)
-                self._append_log(f"[INFO] Diagnostic IA: {debug_info}")
+                self.after(0, self._append_log, f"[INFO] Diagnostic IA: {debug_info}")
                 candidate = find_valid_ai_mask(ai_output)
                 if candidate is not None:
-                    self._set_step(2, "Segmentation IA", "masque valide")
-                    self._set_step(3, "Conversion STL", "en cours")
-                    self._append_log(f"[INFO] Masque IA valide trouvé: {candidate}")
-                    self._set_progress(70, "Conversion du masque IA vers STL...", 12)
+                    self.after(0, self._set_step, 2, "Segmentation IA", "masque valide")
+                    self.after(0, self._set_step, 3, "Conversion STL", "en cours")
+                    self.after(0, self._append_log, f"[INFO] Masque IA valide trouvé: {candidate}")
+                    self.after(0, self._set_progress, 70, "Conversion du masque IA vers STL...", 12)
+                    diagnostic_mask = nifti_to_mask(candidate)
                     stl_file = nifti_to_stl(candidate, output_path)
-                    self._append_log(f"[INFO] STL IA exporté: {stl_file}")
-                    self._set_step(3, "Conversion STL", "terminée")
+                    self.after(0, self._append_log, f"[INFO] STL IA exporté: {stl_file}")
+                    self.after(0, self._set_step, 3, "Conversion STL", "terminée")
                 else:
                     raise ValueError("Le masque IA est vide ou invalide.")
             else:
-                self._set_step(2, "Segmentation IA", "fallback HU")
-                self._set_step(3, "Conversion STL", "en cours")
-                self._append_log("[WARN] Aucun masque IA valide, bascule sur la segmentation HU.")
-                self._set_progress(55, "Fallback sur segmentation HU...", 10)
-                mask = threshold_segmentation(volume, min_hu=min_hu, max_hu=max_hu)
-                stl_file = mask_to_stl(mask, output_path)
-                self._append_log(f"[INFO] STL HU exporté: {stl_file}")
-                self._set_step(3, "Conversion STL", "terminée")
+                self.after(0, self._set_step, 2, "Segmentation IA", "fallback HU")
+                self.after(0, self._set_step, 3, "Conversion STL", "en cours")
+                self.after(0, self._append_log, "[WARN] Aucun masque IA valide, bascule sur la segmentation HU.")
+                self.after(0, self._set_progress, 55, "Fallback sur segmentation HU...", 10)
+                diagnostic_mask = threshold_segmentation(volume, min_hu=min_hu, max_hu=max_hu)
+                stl_file = mask_to_stl(diagnostic_mask, output_path)
+                self.after(0, self._append_log, f"[INFO] STL HU exporté: {stl_file}")
+                self.after(0, self._set_step, 3, "Conversion STL", "terminée")
 
-            self._set_step(4, "Ouverture", "en cours")
-            self._append_log("[INFO] Ouverture du résultat dans le visualiseur.")
-            self._set_progress(100, "Export terminé.", 0)
+            diagnostic_dir = DEFAULT_OUTPUT_DIR / "diagnostic_visual"
+            diagnostic_paths = create_diagnostic_views(
+                volume,
+                diagnostic_mask,
+                stl_file,
+                diagnostic_dir,
+                source_label=Path(dicom_dir).name,
+            )
+            for diagnostic_path in diagnostic_paths:
+                self.after(0, self._append_log, f"[INFO] Vue diagnostic: {diagnostic_path}")
+            open_diagnostic_folder(diagnostic_dir)
+
+            self.after(0, self._set_step, 4, "Ouverture", "en cours")
+            self.after(0, self._append_log, "[INFO] Ouverture du résultat dans le visualiseur.")
+            self.after(0, self._set_progress, 100, "Export terminé.", 0)
             opened = open_visualizer(stl_file)
             if opened:
-                self._set_step(4, "Ouverture", "terminée")
-                self._append_log("[INFO] Le STL a bien été ouvert dans un visualiseur.")
-                messagebox.showinfo("Succès", f"Fichier STL créé :\n{stl_file}\n\nOuvert dans un visualiseur disponible.")
+                self.after(0, self._set_step, 4, "Ouverture", "terminée")
+                self.after(0, self._append_log, "[INFO] Le STL a bien été ouvert dans un visualiseur.")
+                self.after(0, messagebox.showinfo, "Succès", f"Fichier STL créé :\n{stl_file}\n\nOuvert dans un visualiseur disponible.")
             else:
-                self._set_step(4, "Ouverture", "visualiseur absent")
-                self._append_log("[WARN] Aucun visualiseur détecté. L’utilisateur doit ouvrir le STL manuellement.")
-                messagebox.showinfo("Succès", f"Fichier STL créé :\n{stl_file}\n\nAucun visualiseur détecté. Ouvrez-le manuellement.")
+                self.after(0, self._set_step, 4, "Ouverture", "visualiseur absent")
+                self.after(0, self._append_log, "[WARN] Aucun visualiseur détecté. L’utilisateur doit ouvrir le STL manuellement.")
+                self.after(0, messagebox.showinfo, "Succès", f"Fichier STL créé :\n{stl_file}\n\nAucun visualiseur détecté. Ouvrez-le manuellement.")
         except Exception as exc:
-            self._set_progress(0, "Erreur pendant le traitement.", 0)
-            self._append_log(f"[ERROR] {exc}")
-            for index, label in enumerate(self.step_vars):
-                text = label.cget("text")
-                if "en cours" in text:
-                    label.config(text=text.replace("en cours", "erreur"), foreground="#b00020")
-            messagebox.showerror(
-                "Erreur",
-                f"Le traitement a échoué :\n{exc}\n\nLe dépôt contient des fonctions de debug explicites pour isoler le problème."
-            )
+            self.after(0, self._set_progress, 0, "Erreur pendant le traitement.", 0)
+            self.after(0, self._append_log, f"[ERROR] {exc}")
+            self.after(0, self._finalize_error_state)
+            self.after(0, messagebox.showerror, "Erreur", f"Le traitement a échoué :\n{exc}\n\nLe dépôt contient des fonctions de debug explicites pour isoler le problème.")
         finally:
-            self.status_var.set("Prêt")
-            self.eta_var.set("ETA : --")
+            self.after(0, self._finalize_run)
+
+    def _finalize_error_state(self) -> None:
+        """Met l’interface en état d’erreur sans bloquer la fenêtre."""
+        for index, label in enumerate(self.step_vars):
+            text = label.cget("text")
+            if "en cours" in text:
+                label.config(text=text.replace("en cours", "erreur"), foreground="#b00020")
+
+    def _finalize_run(self) -> None:
+        """Restaure le bouton et l’état final après le traitement."""
+        self._running = False
+        self.launch_button.config(state="normal")
+        self.status_var.set("Prêt")
+        self.eta_var.set("ETA : --")
 
 
 def main() -> None:
