@@ -205,6 +205,7 @@ def run_total_segmentator(
     output_dir: str | os.PathLike,
     roi_subset: Sequence[str] | str | None = None,
     fast: bool = True,
+    higher_order_resampling: bool = False,
     verbose: bool = False,
 ) -> str | None:
     """Lance TotalSegmentator sur une entrée DICOM ou un dossier DICOM.
@@ -218,6 +219,7 @@ def run_total_segmentator(
         output_dir: dossier où placer les sorties NIfTI.
         roi_subset: noms des classes à segmenter, transmis à TotalSegmentator.
         fast: active le mode rapide si disponible.
+        higher_order_resampling: améliore le rééchantillonnage des masques de sortie.
         verbose: si True, affiche plus de détails dans la console.
 
     Returns:
@@ -242,6 +244,8 @@ def run_total_segmentator(
     cmd.extend(["-i", str(dicom_input), "-o", str(out_dir)])
     if fast:
         cmd.append("--fast")
+    if higher_order_resampling:
+        cmd.append("--higher_order_resampling")
     if roi_subset:
         if isinstance(roi_subset, str):
             roi_names = roi_subset.replace(",", " ").split()

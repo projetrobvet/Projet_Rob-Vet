@@ -231,7 +231,8 @@ class App(tk.Tk):
                 dicom_dir,
                 ai_output_dir,
                 roi_subset=TOTAL_BONE_ROI_SUBSET,
-                fast=True,
+                fast=False,
+                higher_order_resampling=True,
                 verbose=True,
             )
             print("AI OUTPUT DIR:", ai_output)

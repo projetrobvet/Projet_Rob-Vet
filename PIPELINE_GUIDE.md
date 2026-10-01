@@ -93,7 +93,8 @@ Tenter de segmenter automatiquement les structures osseuses grâce à un modèle
 
 ### Ce que le code fait
 - détecte si TotalSegmentator est installé localement
-- exécute TotalSegmentator avec `--fast` et une liste explicite de labels osseux via `--roi_subset`
+- exécute TotalSegmentator en résolution normale (sans `--fast`), avec une liste explicite de labels osseux via `--roi_subset`
+- active le rééchantillonnage de sortie haute qualité pour limiter l’aspect voxelisé
 - n’enregistre que les masques des régions osseuses demandées
 - fusionne uniquement les masques osseux non vides
 
@@ -101,6 +102,7 @@ Tenter de segmenter automatiquement les structures osseuses grâce à un modèle
 - seuls les fichiers dont le label correspond à une structure osseuse sont combinés
 - tous les masques osseux non vides sont fusionnés, au lieu de retenir le premier fichier trouvé
 - les masques d’organes non osseux ne sont ni enregistrés ni relus par le GUI
+- en l’absence de GPU, la résolution normale privilégie la fidélité au détriment de la vitesse
 - une sortie absente ou invalide arrête le pipeline sans fallback HU
 
 ### Résultat attendu

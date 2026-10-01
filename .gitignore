@@ -3,6 +3,9 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+# Generated model output
+/sortie/os_patient.stl
+
 # C extensions
 *.so
 

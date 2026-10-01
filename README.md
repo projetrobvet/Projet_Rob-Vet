@@ -15,7 +15,7 @@ Ce projet vise à convertir des volumes DICOM en STL osseux via les masques anat
 
 1. Vérification du dossier DICOM et sélection de la série CT la plus pertinente.
 2. Chargement du volume 3D avec SimpleITK.
-3. Segmentation IA via TotalSegmentator, limitée aux classes osseuses nécessaires.
+3. Segmentation IA via TotalSegmentator en résolution normale, limitée aux classes osseuses nécessaires, avec rééchantillonnage de sortie haute qualité.
 4. Fusion de tous les masques NIfTI dont le label désigne un os.
 5. Conversion des masques osseux en STL avec l’espacement et l’orientation du scanner.
 6. Ouverture du résultat.
@@ -60,5 +60,6 @@ pip install -r requirements.txt
 ## Remarques
 
 - TotalSegmentator doit être installé pour générer le STL osseux. En cas d’absence ou d’échec, le GUI s’arrête au lieu d’exporter un masque HU qui pourrait inclure des tissus non osseux.
+- Le GUI privilégie la qualité à la vitesse; sans GPU, la segmentation en résolution normale peut être longue.
 - Référence TotalSegmentator : Wasserthal et al., *Radiology: Artificial Intelligence* (2023), https://doi.org/10.1148/ryai.230024.
 - Le fichier STL est exporté dans le dossier `sortie/` par défaut.
