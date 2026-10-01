@@ -1,6 +1,6 @@
 # Projet_Rob-Vet
 
-Ce projet vise à convertir des volumes DICOM en STL osseux, avec une voie d’exécution automatique via TotalSegmentator et une voie de secours basée sur un seuil HU.
+Ce projet vise à convertir des volumes DICOM en STL osseux via les masques anatomiques TotalSegmentator. Le GUI combine uniquement les labels d’os et s’arrête si la segmentation osseuse IA n’est pas disponible ou exploitable.
 
 ## Structure du projet
 
@@ -15,10 +15,10 @@ Ce projet vise à convertir des volumes DICOM en STL osseux, avec une voie d’e
 
 1. Vérification du dossier DICOM et sélection de la série CT la plus pertinente.
 2. Chargement du volume 3D avec SimpleITK.
-3. Tentative de segmentation IA via TotalSegmentator.
-4. Validation du masque NIfTI généré.
-5. Si l’IA ne donne rien de valide, fallback sur un masque HU spécifique aux os.
-6. Conversion du masque en STL et ouverture du résultat.
+3. Segmentation IA via TotalSegmentator, limitée aux classes osseuses nécessaires.
+4. Fusion de tous les masques NIfTI dont le label désigne un os.
+5. Conversion des masques osseux en STL avec l’espacement et l’orientation du scanner.
+6. Ouverture du résultat.
 
 Après chaque conversion, trois vues de contrôle sont enregistrées dans
 `sortie/diagnostic_visual/` : le volume DICOM en vues orthogonales, une coupe
@@ -59,5 +59,6 @@ pip install -r requirements.txt
 
 ## Remarques
 
-- TotalSegmentator peut ne pas être présent localement ; dans ce cas, le GUI bascule automatiquement sur la segmentation HU.
+- TotalSegmentator doit être installé pour générer le STL osseux. En cas d’absence ou d’échec, le GUI s’arrête au lieu d’exporter un masque HU qui pourrait inclure des tissus non osseux.
+- Référence TotalSegmentator : Wasserthal et al., *Radiology: Artificial Intelligence* (2023), https://doi.org/10.1148/ryai.230024.
 - Le fichier STL est exporté dans le dossier `sortie/` par défaut.

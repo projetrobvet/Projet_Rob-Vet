@@ -20,7 +20,7 @@ Le flux attendu est :
 6. exporter un STL
 7. ouvrir le fichier dans un visualiseur
 
-Le système essaye d’utiliser une segmentation IA (TotalSegmentator) puis bascule sur un seuil HU si l’IA ne donne rien de valide.
+Le GUI utilise les labels anatomiques osseux de TotalSegmentator et fusionne les masques osseux générés. Si l’IA échoue ou ne fournit aucun masque osseux exploitable, le traitement s’arrête sans produire de STL. Le seuil HU reste disponible comme utilitaire de diagnostic, mais ne garantit pas une segmentation composée uniquement d’os.
 
 ---
 
@@ -93,15 +93,15 @@ Tenter de segmenter automatiquement les structures osseuses grâce à un modèle
 
 ### Ce que le code fait
 - détecte si TotalSegmentator est installé localement
-- tente d’exécuter la commande sur les DICOM d’entrée
-- sort les fichiers NIfTI dans un dossier de sortie
-- vérifie ensuite si les NIfTI contiennent des voxels non nuls
+- exécute TotalSegmentator avec `--fast` et une liste explicite de labels osseux via `--roi_subset`
+- n’enregistre que les masques des régions osseuses demandées
+- fusionne uniquement les masques osseux non vides
 
 ### Points critiques
-- si TotalSegmentator n’est pas installé, le programme ne produit aucune sortie IA
-- si la commande échoue, le pipeline bascule en fallback
-- si la sortie est vide, le pipeline ne doit pas exporter un STL vide
-- si le masque IA contient plusieurs structures, il faut choisir la bonne structure osseuse
+- seuls les fichiers dont le label correspond à une structure osseuse sont combinés
+- tous les masques osseux non vides sont fusionnés, au lieu de retenir le premier fichier trouvé
+- les masques d’organes non osseux ne sont ni enregistrés ni relus par le GUI
+- une sortie absente ou invalide arrête le pipeline sans fallback HU
 
 ### Résultat attendu
 Un masque NIfTI contenant la structure osseuse ou au moins une portion anatomique exploitable.
@@ -111,10 +111,10 @@ Un masque IA vide ou trop large peut produire un STL en bloc, même si le scanne
 
 ---
 
-## 6. Étape 4 : fallback HU
+## 6. Seuil HU historique (non utilisé par le GUI)
 
 ### Rôle
-Si l’IA ne marche pas, le pipeline retombe sur une méthode classique : seuil HU.
+La fonction de seuil HU est conservée pour les essais et diagnostics, mais le GUI ne l’utilise plus pour exporter le STL final. Un seuil d’intensité peut aussi retenir du métal, du contraste ou d’autres voxels denses et ne permet donc pas de garantir un résultat osseux.
 
 ### Ce que le code fait
 - prend le volume CT brut
@@ -128,7 +128,7 @@ Si l’IA ne marche pas, le pipeline retombe sur une méthode classique : seuil 
 - le seuil HU seul ne suffit pas ; il faut ensuite isoler le bon composant
 
 ### Résultat attendu
-Un masque 3D binaire représentant les structures osseuses potentielles.
+Un masque 3D binaire de voxels denses candidats, à vérifier visuellement; cette méthode ne certifie pas qu’ils sont tous osseux.
 
 ### Exemple de problème
 Le seuil trop large donne un objet volumineux et cubique, typique du mauvais rendu visible dans les captures.
@@ -152,15 +152,14 @@ Si on exporte tout, le STL est mauvais.
 ### Ce que le code essaye de faire
 - labelise tous les composants connectés
 - élimine les petites structures
-- garde le composant principal
-- préférence pour le composant centré dans le volume
-- évite les artefacts parasites loin du centre
+- conserve tous les composants au-dessus du seuil de taille
+- supprime les petites îles susceptibles d’être des artefacts
 
 ### Pourquoi c’est critique
 C’est le point où un mauvais choix transforme un bon scan en mauvais STL.
 
 ### Résultat attendu
-Un seul masque binaire principal, représentant la structure osseuse retenue.
+Un masque binaire réunissant les os sélectionnés, y compris lorsqu’ils sont séparés dans le volume.
 
 ### Exemple de problème
 Si le code garde un composant parasite large mais hors cible, le STL ressemble à un objet en barre, en bloc ou en “cube allongé”.

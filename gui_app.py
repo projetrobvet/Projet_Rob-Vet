@@ -17,10 +17,10 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from ai_tools import debug_ai_outputs, find_valid_ai_mask, run_total_segmentator
+from ai_tools import TOTAL_BONE_ROI_SUBSET, combine_bone_masks, run_total_segmentator
 from dicom_tools import debug_dicom_summary, load_volume, validate_dicom_input
 from diagnostic_visual import create_diagnostic_views, open_diagnostic_folder
-from stl_tools import mask_to_stl, nifti_to_mask, nifti_to_stl, open_visualizer, threshold_segmentation
+from stl_tools import mask_to_stl, open_visualizer
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DICOM_DIR = BASE_DIR / "DICOM"
@@ -73,18 +73,8 @@ class App(tk.Tk):
         self.entry_output.insert(0, str(DEFAULT_OUTPUT_STL))
         ttk.Button(frame, text="Enregistrer", command=self._browse_output).grid(row=2, column=2)
 
-        ttk.Label(frame, text="Seuil min HU :").grid(row=3, column=0, sticky="w")
-        self.entry_min = ttk.Entry(frame, width=18)
-        self.entry_min.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=6)
-        self.entry_min.insert(0, "200")
-
-        ttk.Label(frame, text="Seuil max HU :").grid(row=3, column=2, sticky="w", padx=(18, 0))
-        self.entry_max = ttk.Entry(frame, width=18)
-        self.entry_max.grid(row=3, column=3, sticky="w", padx=(8, 0), pady=6)
-        self.entry_max.insert(0, "3000")
-
         self.steps_frame = ttk.LabelFrame(frame, text="Étapes du traitement")
-        self.steps_frame.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(14, 10))
+        self.steps_frame.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(14, 10))
 
         self.step_vars = []
         for i in range(5):
@@ -93,29 +83,29 @@ class App(tk.Tk):
             self.step_vars.append(label)
 
         self.log_frame = ttk.LabelFrame(frame, text="Journal détaillé")
-        self.log_frame.grid(row=5, column=0, columnspan=4, sticky="nsew", pady=(0, 10))
+        self.log_frame.grid(row=4, column=0, columnspan=4, sticky="nsew", pady=(0, 10))
         self.log_text = tk.Text(self.log_frame, height=8, wrap="word", state="disabled", bg="#f7f7f7")
         self.log_text.pack(fill="both", expand=True, padx=8, pady=8)
 
         self.progress = ttk.Progressbar(frame, orient="horizontal", length=620, mode="determinate")
-        self.progress.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(4, 8))
+        self.progress.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(4, 8))
 
         ttk.Label(frame, textvariable=self.status_var, foreground="#1a5f99").grid(
-            row=7, column=0, columnspan=3, sticky="w"
+            row=6, column=0, columnspan=3, sticky="w"
         )
         ttk.Label(frame, textvariable=self.eta_var, foreground="#2d7d32").grid(
-            row=7, column=3, sticky="e"
+            row=6, column=3, sticky="e"
         )
 
         self.launch_button = ttk.Button(frame, text="Lancer la conversion", command=self._run_pipeline)
-        self.launch_button.grid(row=8, column=0, columnspan=4, pady=(20, 8), sticky="ew")
+        self.launch_button.grid(row=7, column=0, columnspan=4, pady=(20, 8), sticky="ew")
 
     def _reset_steps(self) -> None:
         """Réinitialise l’état visuel des étapes."""
         steps = [
             "1. Vérification du dossier DICOM",
             "2. Chargement de la série CT",
-            "3. Analyse IA / segmentation",
+            "3. Segmentation IA des os",
             "4. Conversion du masque vers STL",
             "5. Ouverture du résultat",
         ]
@@ -189,13 +179,6 @@ class App(tk.Tk):
             messagebox.showerror("Erreur", "Choisissez un dossier DICOM valide.")
             return
 
-        try:
-            min_hu = float(self.entry_min.get())
-            max_hu = float(self.entry_max.get())
-        except ValueError:
-            messagebox.showerror("Erreur", "Les seuils HU doivent être des nombres valides.")
-            return
-
         if not output_path:
             output_path = str(DEFAULT_OUTPUT_STL)
 
@@ -209,12 +192,12 @@ class App(tk.Tk):
 
         self._worker = threading.Thread(
             target=self._pipeline_worker,
-            args=(dicom_dir, output_path, min_hu, max_hu),
+            args=(dicom_dir, output_path),
             daemon=True,
         )
         self._worker.start()
 
-    def _pipeline_worker(self, dicom_dir: str, output_path: str, min_hu: float, max_hu: float) -> None:
+    def _pipeline_worker(self, dicom_dir: str, output_path: str) -> None:
         """Travail réel du pipeline, hors du thread principal Tkinter."""
         start = time.time()
         total_steps = 5
@@ -242,37 +225,37 @@ class App(tk.Tk):
             self.after(0, self._set_step, 2, "Segmentation IA", "en cours")
             self.after(0, self._append_log, "[INFO] Tentative de segmentation IA via TotalSegmentator.")
             self.after(0, self._set_progress, 40, "Analyse IA avec TotalSegmentator...", self._estimate_runtime(2, total_steps, elapsed))
-            ai_output_dir = DEFAULT_OUTPUT_DIR / "ai_segmentation"
+            ai_output_dir = DEFAULT_OUTPUT_DIR / "ai_segmentation" / f"run_{time.time_ns()}"
             ai_output_dir.mkdir(parents=True, exist_ok=True)
-            ai_output = run_total_segmentator(dicom_dir, ai_output_dir, fast=True, verbose=True)
+            ai_output = run_total_segmentator(
+                dicom_dir,
+                ai_output_dir,
+                roi_subset=TOTAL_BONE_ROI_SUBSET,
+                fast=True,
+                verbose=True,
+            )
             print("AI OUTPUT DIR:", ai_output)
-            self.after(0, self._append_log, f"[INFO] Sortie IA détectée: {ai_output}")
+            if not ai_output:
+                raise ValueError(
+                    "TotalSegmentator n’a produit aucun masque. Aucun STL n’a été créé, "
+                    "car le seuillage HU ne permet pas de garantir un résultat composé uniquement d’os."
+                )
 
-            if ai_output:
-                debug_info = debug_ai_outputs(ai_output)
-                print("AI DEBUG:", debug_info)
-                self.after(0, self._append_log, f"[INFO] Diagnostic IA: {debug_info}")
-                candidate = find_valid_ai_mask(ai_output)
-                if candidate is not None:
-                    self.after(0, self._set_step, 2, "Segmentation IA", "masque valide")
-                    self.after(0, self._set_step, 3, "Conversion STL", "en cours")
-                    self.after(0, self._append_log, f"[INFO] Masque IA valide trouvé: {candidate}")
-                    self.after(0, self._set_progress, 70, "Conversion du masque IA vers STL...", 12)
-                    diagnostic_mask = nifti_to_mask(candidate)
-                    stl_file = nifti_to_stl(candidate, output_path)
-                    self.after(0, self._append_log, f"[INFO] STL IA exporté: {stl_file}")
-                    self.after(0, self._set_step, 3, "Conversion STL", "terminée")
-                else:
-                    raise ValueError("Le masque IA est vide ou invalide.")
-            else:
-                self.after(0, self._set_step, 2, "Segmentation IA", "fallback HU")
-                self.after(0, self._set_step, 3, "Conversion STL", "en cours")
-                self.after(0, self._append_log, "[WARN] Aucun masque IA valide, bascule sur la segmentation HU.")
-                self.after(0, self._set_progress, 55, "Fallback sur segmentation HU...", 10)
-                diagnostic_mask = threshold_segmentation(volume, min_hu=min_hu, max_hu=max_hu)
-                stl_file = mask_to_stl(diagnostic_mask, output_path)
-                self.after(0, self._append_log, f"[INFO] STL HU exporté: {stl_file}")
-                self.after(0, self._set_step, 3, "Conversion STL", "terminée")
+            diagnostic_mask, spacing, direction, bone_files = combine_bone_masks(ai_output)
+            self.after(0, self._set_step, 2, "Segmentation IA des os", f"{len(bone_files)} masques osseux")
+            self.after(0, self._set_step, 3, "Conversion STL", "en cours")
+            self.after(0, self._append_log, f"[INFO] Masques osseux fusionnés: {', '.join(bone_files)}")
+            self.after(0, self._set_progress, 70, "Conversion des masques osseux vers STL...", 12)
+            stl_file = mask_to_stl(
+                diagnostic_mask,
+                output_path,
+                spacing=spacing,
+                direction=direction,
+                min_component_voxels=100,
+                smooth_mask=False,
+            )
+            self.after(0, self._append_log, f"[INFO] STL osseux exporté: {stl_file}")
+            self.after(0, self._set_step, 3, "Conversion STL", "terminée")
 
             diagnostic_dir = DEFAULT_OUTPUT_DIR / "diagnostic_visual"
             diagnostic_paths = create_diagnostic_views(

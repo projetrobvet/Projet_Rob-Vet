@@ -68,13 +68,8 @@ def debug_mask_selection(mask: np.ndarray, min_voxels: int = 8000) -> dict:
     }
 
 
-def select_best_bone_component(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
-    """Sélectionne le composant osseux principal le plus robuste.
-
-    La logique priorise le composant le plus volumineux, mais rejette aussi les
-    structures trop éloignées du centre du volume ou trop petites pour être une vraie
-    structure osseuse. Cela limite les artefacts parasites qui créent le rendu cubique.
-    """
+def select_significant_bone_components(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
+    """Conserve tous les composants assez grands pour être des structures osseuses."""
     if mask is None or mask.size == 0:
         return np.zeros_like(mask, dtype=np.uint8)
 
@@ -83,31 +78,18 @@ def select_best_bone_component(mask: np.ndarray, min_voxels: int = 8000) -> np.n
         return binary
 
     labeled, n_components = ndimage.label(binary)
-    if n_components <= 1:
-        return binary
+    if n_components == 0:
+        return np.zeros_like(binary)
 
-    center = np.array(binary.shape) / 2.0
-    candidate_data = []
-    for component_id in range(1, n_components + 1):
-        component = labeled == component_id
-        voxel_count = int(component.sum())
-        if voxel_count < min_voxels:
-            continue
+    component_sizes = np.bincount(labeled.ravel())
+    keep_component = component_sizes >= min_voxels
+    keep_component[0] = False
+    return keep_component[labeled].astype(np.uint8)
 
-        coords = np.argwhere(component)
-        if coords.size == 0:
-            continue
-        centroid = coords.mean(axis=0)
-        distance_to_center = np.linalg.norm(centroid - center)
-        candidate_data.append((distance_to_center, voxel_count, component_id))
 
-    if not candidate_data:
-        return binary
-
-    # On préfère le composant principal centré et le plus volumineux.
-    candidate_data.sort(key=lambda item: (item[0], -item[1]))
-    selected_id = candidate_data[0][2]
-    return (labeled == selected_id).astype(np.uint8)
+def select_best_bone_component(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
+    """Compatibilité historique: conserve maintenant tous les composants significatifs."""
+    return select_significant_bone_components(mask, min_voxels=min_voxels)
 
 
 def suggest_hu_bounds(volume: sitk.Image) -> tuple[float, float]:
@@ -131,11 +113,15 @@ def suggest_hu_bounds(volume: sitk.Image) -> tuple[float, float]:
     return float(min_hu), float(max_hu)
 
 
-def clean_mask_for_stl(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
+def clean_mask_for_stl(
+    mask: np.ndarray,
+    min_voxels: int = 8000,
+    smooth: bool = True,
+) -> np.ndarray:
     """Nettoie un masque volumique avant conversion vers STL.
 
     Cette variante est la plus robuste pour obtenir une forme osseuse moins cubique :
-    - sélection du bon composant osseux,
+    - conservation de tous les composants assez grands,
     - suppression des artefacts de petite taille,
     - remplissage des trous internes,
     - conservation du composant principal,
@@ -148,12 +134,11 @@ def clean_mask_for_stl(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
     if not np.any(binary):
         return binary
 
-    debug = debug_mask_selection(binary, min_voxels=min_voxels)
-    if debug.get("selected_id") is not None:
-        print(f"[MASK_DEBUG] selected_component_id={debug['selected_id']} voxels={debug['selected_voxels']} centroid={debug['selected_centroid']} distance={debug['selected_distance']}")
-
-    binary = select_best_bone_component(binary, min_voxels=min_voxels)
+    binary = select_significant_bone_components(binary, min_voxels=min_voxels)
     if not np.any(binary):
+        return binary
+
+    if not smooth:
         return binary
 
     # 1) remplissage des trous internes pour éviter les surfaces brecées
@@ -167,14 +152,9 @@ def clean_mask_for_stl(mask: np.ndarray, min_voxels: int = 8000) -> np.ndarray:
     smoothed = ndimage.gaussian_filter(binary.astype(np.float32), sigma=(0.8, 0.8, 0.8))
     binary = (smoothed > 0.35).astype(np.uint8)
 
-    # 4) nettoyage final afin de ne conserver que le squelette anatomique principal
+    # 4) nettoyage final sans éliminer les os séparés
     binary = ndimage.binary_fill_holes(binary).astype(np.uint8)
-    labeled_final, n_final = ndimage.label(binary)
-    if n_final > 1:
-        final_sizes = np.bincount(labeled_final.ravel())
-        if final_sizes.size > 1:
-            main_final_id = np.argmax(final_sizes[1:]) + 1
-            binary = (labeled_final == main_final_id).astype(np.uint8)
+    binary = select_significant_bone_components(binary, min_voxels=min_voxels)
 
     return binary
 
@@ -247,7 +227,14 @@ def smooth_mesh_for_stl(mesh: trimesh.Trimesh, iterations: int = 2, alpha: float
     return smoothed
 
 
-def mask_to_stl(mask: np.ndarray, output_path: str | os.PathLike) -> str:
+def mask_to_stl(
+    mask: np.ndarray,
+    output_path: str | os.PathLike,
+    spacing: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    direction: tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    min_component_voxels: int = 8000,
+    smooth_mask: bool = True,
+) -> str:
     """Convertit un masque 3D en fichier STL avec ``marching_cubes``.
 
     La méthode est conçue pour être plus robuste et plus naturelle visuellement :
@@ -267,7 +254,14 @@ def mask_to_stl(mask: np.ndarray, output_path: str | os.PathLike) -> str:
     if mask is None or not np.any(mask):
         raise ValueError("Le masque est vide : aucun voxel segmenté à exporter en STL.")
 
-    cleaned = clean_mask_for_stl(mask)
+    if len(spacing) != 3 or any(not np.isfinite(value) or value <= 0 for value in spacing):
+        raise ValueError("L’espacement du volume doit contenir trois valeurs positives.")
+
+    cleaned = clean_mask_for_stl(
+        mask,
+        min_voxels=min_component_voxels,
+        smooth=smooth_mask,
+    )
     if not np.any(cleaned):
         raise ValueError("Le masque nettoyé est vide : l’export STL est impossible.")
 
@@ -277,12 +271,18 @@ def mask_to_stl(mask: np.ndarray, output_path: str | os.PathLike) -> str:
     # Le masque est filtré pour ne garder que le composant osseux principal avant
     # triangulation, ce qui évite le rendu cubique de volumes parasites.
     surface = cleaned.astype(np.float32)
-    verts, faces, _, _ = marching_cubes(surface, level=0.5)
+    verts, faces, _, _ = marching_cubes(
+        surface,
+        level=0.5,
+        spacing=tuple(reversed(spacing)),
+    )
 
     if faces.size == 0 or verts.size == 0:
         raise ValueError("Le maillage STL généré est vide : la segmentation doit être revue.")
 
-    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    direction_matrix = np.asarray(direction, dtype=np.float64).reshape(3, 3)
+    vertices_xyz = verts[:, ::-1] @ direction_matrix.T
+    mesh = trimesh.Trimesh(vertices=vertices_xyz, faces=faces, process=False)
     mesh = smooth_mesh_for_stl(mesh, iterations=2, alpha=0.5)
     mesh.export(str(output))
     return str(output)

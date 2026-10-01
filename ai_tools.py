@@ -14,10 +14,34 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import SimpleITK as sitk
+
+
+TOTAL_BONE_ROI_SUBSET = (
+    "sacrum",
+    *(f"vertebrae_C{level}" for level in range(1, 8)),
+    *(f"vertebrae_T{level}" for level in range(1, 13)),
+    *(f"vertebrae_L{level}" for level in range(1, 6)),
+    "vertebrae_S1",
+    *(f"rib_left_{number}" for number in range(1, 13)),
+    *(f"rib_right_{number}" for number in range(1, 13)),
+    "sternum",
+    "skull",
+    "humerus_left",
+    "humerus_right",
+    "scapula_left",
+    "scapula_right",
+    "clavicula_left",
+    "clavicula_right",
+    "femur_left",
+    "femur_right",
+    "hip_left",
+    "hip_right",
+)
 
 
 def detect_total_segmentator() -> str | list[str] | None:
@@ -142,7 +166,7 @@ def select_bone_mask_candidates(output_dir: str | os.PathLike) -> list[Path]:
     osseuses (vertèbres, côtes, crâne, bassin, etc.).
     """
     files = list_generated_nifti(output_dir)
-    bone_keywords = (
+    bone_prefixes = (
         "vertebrae_",
         "rib_",
         "sternum",
@@ -161,22 +185,25 @@ def select_bone_mask_candidates(output_dir: str | os.PathLike) -> list[Path]:
         "ulna_",
         "radius_",
         "patella_",
-        "os_",
     )
 
     preferred = []
     for file_path in files:
         name = file_path.name.lower()
-        if any(keyword in name for keyword in bone_keywords):
+        if name.endswith(".nii.gz"):
+            name = name[:-7]
+        elif name.endswith(".nii"):
+            name = name[:-4]
+        if name.startswith(bone_prefixes):
             preferred.append(file_path)
 
-    return preferred if preferred else files
+    return preferred
 
 
 def run_total_segmentator(
     dicom_input: str | os.PathLike,
     output_dir: str | os.PathLike,
-    roi_subset: str | None = None,
+    roi_subset: Sequence[str] | str | None = None,
     fast: bool = True,
     verbose: bool = False,
 ) -> str | None:
@@ -189,7 +216,7 @@ def run_total_segmentator(
     Args:
         dicom_input: dossier DICOM ou fichier DICOM.
         output_dir: dossier où placer les sorties NIfTI.
-        roi_subset: liste de régions optionnelle, par exemple ``"vertebrae,rib"``.
+        roi_subset: noms des classes à segmenter, transmis à TotalSegmentator.
         fast: active le mode rapide si disponible.
         verbose: si True, affiche plus de détails dans la console.
 
@@ -216,7 +243,12 @@ def run_total_segmentator(
     if fast:
         cmd.append("--fast")
     if roi_subset:
-        cmd.extend(["--roi_subset", str(roi_subset)])
+        if isinstance(roi_subset, str):
+            roi_names = roi_subset.replace(",", " ").split()
+        else:
+            roi_names = list(roi_subset)
+        if roi_names:
+            cmd.extend(["--roi_subset", *roi_names])
 
     if verbose:
         print("Commande TotalSegmentator :", " ".join(cmd))
@@ -254,3 +286,79 @@ def find_valid_ai_mask(output_dir: str | os.PathLike) -> Path | None:
         if validate_nifti_mask(file_path):
             return file_path
     return None
+
+
+def combine_bone_masks(
+    output_dir: str | os.PathLike,
+    reference_image: sitk.Image | None = None,
+) -> tuple[np.ndarray, tuple[float, float, float], tuple[float, ...], list[str]]:
+    """Fusionne uniquement les masques TotalSegmentator correspondant à des os."""
+    candidates = select_bone_mask_candidates(output_dir)
+    if not candidates:
+        raise ValueError("Aucun masque osseux TotalSegmentator n’a été généré.")
+
+    reference_geometry = None
+    reference_name = None
+    target_image = reference_image
+    if target_image is not None:
+        reference_geometry = (
+            target_image.GetSize(),
+            target_image.GetOrigin(),
+            target_image.GetSpacing(),
+            target_image.GetDirection(),
+        )
+        reference_name = "volume DICOM"
+        spacing = target_image.GetSpacing()
+        direction = target_image.GetDirection()
+        combined = np.zeros(tuple(reversed(target_image.GetSize())), dtype=np.uint8)
+    else:
+        combined = None
+        spacing = None
+        direction = None
+    included_files = []
+
+    for file_path in candidates:
+        image = sitk.ReadImage(str(file_path))
+        if image.GetDimension() != 3:
+            raise ValueError(f"Le masque osseux n’est pas 3D : {file_path.name}")
+
+        geometry = (
+            image.GetSize(),
+            image.GetOrigin(),
+            image.GetSpacing(),
+            image.GetDirection(),
+        )
+        if reference_geometry is None:
+            reference_geometry = geometry
+            reference_name = file_path.name
+            spacing = image.GetSpacing()
+            direction = image.GetDirection()
+            combined = np.zeros(tuple(reversed(image.GetSize())), dtype=np.uint8)
+        elif geometry != reference_geometry:
+            if target_image is None:
+                raise ValueError(
+                    f"Les masques osseux n’ont pas la même géométrie que "
+                    f"{reference_name} : {file_path.name}"
+                )
+            image = sitk.Resample(
+                image,
+                target_image,
+                sitk.Transform(),
+                sitk.sitkNearestNeighbor,
+                0,
+                sitk.sitkUInt8,
+            )
+
+        array = sitk.GetArrayFromImage(image)
+        if array.shape != combined.shape:
+            raise ValueError(f"Dimensions incompatibles pour le masque : {file_path.name}")
+        if np.any(array):
+            combined |= (array > 0).astype(np.uint8)
+            included_files.append(file_path.name)
+
+        del array, image
+
+    if combined is None or not np.any(combined):
+        raise ValueError("Les masques osseux TotalSegmentator sont tous vides.")
+
+    return combined, spacing, direction, included_files
