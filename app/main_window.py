@@ -1,5 +1,7 @@
-from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget
+from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog
 from PySide6.QtCore import Qt
+from app.viewer3d import Viewer3D
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -22,15 +24,24 @@ class MainWindow(QMainWindow):
         parametres = menu_bar.addMenu("&Paramètres")
         aide = menu_bar.addMenu("&Aide")
         fichier_action = fichier.addAction("Importer un dossier DICOM")
+        action_stl = fichier.addAction("Ouvrir un modèle STL")
+        action_stl.triggered.connect(self._ouvrir_stl)
         quitter = fichier.addAction("Quitter")
         quitter.triggered.connect(self.close)
+        self.menu_affichage = menu_bar.addMenu("&Affichage")
+
+    def _ouvrir_stl(self):
+        """Ouvre une boîte de dialogue pour 
+        sélectionner un fichier STL et
+        charge le modèle dans le Viewer3D."""
+        chemin, _ = QFileDialog.getOpenFileName(self, "Ouvrir un STL", "", "Modèles 3D (*.stl)")
+        if chemin:
+            self.vue3d.charger_stl(chemin)
 
     def _creer_zone_centrale(self):
         """Crée la zone centrale de l'application avec
-        un QLabel affichant """
-        self.vue3d = QLabel("Vue 3D")
-        self.vue3d.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.vue3d.setStyleSheet("background-color: #2b2b2b; color; white;")
+        un Viewer3D pour l'affichage 3D."""
+        self.vue3d = Viewer3D()
         self.setCentralWidget(self.vue3d)
 
     def _creer_docks(self):
@@ -49,9 +60,9 @@ class MainWindow(QMainWindow):
         self.docks_journal.setWidget(QLabel("Contenu temporaire"))
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.docks_journal)
 
-        self.menuBar().actions()[1].menu().addAction(self.docks_outils.toggleViewAction())
-        self.menuBar().actions()[1].menu().addAction(self.docks_securite.toggleViewAction())
-        self.menuBar().actions()[1].menu().addAction(self.docks_journal.toggleViewAction())
+        self.menu_affichage.addAction(self.docks_outils.toggleViewAction())
+        self.menu_affichage.addAction(self.docks_securite.toggleViewAction())
+        self.menu_affichage.addAction(self.docks_journal.toggleViewAction())
 
     def _creer_barre_etat(self):
         """Crée la barre d'état de l'application."""
