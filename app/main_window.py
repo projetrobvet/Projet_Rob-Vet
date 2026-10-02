@@ -1,5 +1,6 @@
-from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog
+from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog, QWidget, QVBoxLayout
 from PySide6.QtCore import Qt
+from app.panels.import_panel import ImportPanel
 from app.viewer3d import Viewer3D
 from app.panels.view_panel import ViewPanel
 
@@ -21,15 +22,15 @@ class MainWindow(QMainWindow):
         """
         menu_bar = self.menuBar()
         fichier = menu_bar.addMenu("&Fichier")
-        afficher = menu_bar.addMenu("&Affichage")
+        self.menu_affichage = menu_bar.addMenu("&Affichage")
         parametres = menu_bar.addMenu("&Paramètres")
         aide = menu_bar.addMenu("&Aide")
-        fichier_action = fichier.addAction("Importer un dossier DICOM")
+        self.action_importer = fichier.addAction("Importer un dossier DICOM")
         action_stl = fichier.addAction("Ouvrir un modèle STL")
         action_stl.triggered.connect(self._ouvrir_stl)
         quitter = fichier.addAction("Quitter")
         quitter.triggered.connect(self.close)
-        self.menu_affichage = menu_bar.addMenu("&Affichage")
+        
 
     def _ouvrir_stl(self):
         """Ouvre une boîte de dialogue pour 
@@ -48,14 +49,32 @@ class MainWindow(QMainWindow):
     def _creer_docks(self):
         """Crée les docks de l'application avec
         un QLabel affichant un texte temporaire.
-        """
+        """  
         self.docks_outils = QDockWidget("Outils", self) #dock pour les outils 
+
+        self.panneau_import = ImportPanel()
         self.panneau_vues = ViewPanel()
-        self.docks_outils.setWidget(self.panneau_vues) # Assigner le panneau de vues au dock
+        
+        conteneur = QWidget()
+        layout = QVBoxLayout()
+        layout.addWidget(self.panneau_import)
+        layout.addWidget(self.panneau_vues)
+        conteneur.setLayout(layout)
+        self.docks_outils.setWidget(conteneur)
+
+        self.action_importer.triggered.connect(self.panneau_import._choisir_dossier)
+
+        self.panneau_import.generation_demandee.connect(
+            lambda: self.statusBar().showMessage("Génération demandée (module non branché)")
+        )
+        
         self.panneau_vues.dessus_demande.connect(self.vue3d.dessus) # Connecter le signal du panneau de vues à la méthode
         self.panneau_vues.face_demandee.connect(self.vue3d.face)
         self.panneau_vues.cote_demande.connect(self.vue3d.cote)
         self.panneau_vues.recentrer_demande.connect(self.vue3d.recentrer)
+        self.panneau_import.dossier_choisi.connect(
+                    lambda d: self.statusBar().showMessage(f"Dossier : {d}")
+                )
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.docks_outils)
 
         self.docks_securite = QDockWidget("Sécurité", self)
@@ -69,6 +88,10 @@ class MainWindow(QMainWindow):
         self.menu_affichage.addAction(self.docks_outils.toggleViewAction())
         self.menu_affichage.addAction(self.docks_securite.toggleViewAction())
         self.menu_affichage.addAction(self.docks_journal.toggleViewAction())
+
+        
+
+        
 
     def _creer_barre_etat(self):
         """Crée la barre d'état de l'application."""
