@@ -1,6 +1,7 @@
 from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog
 from PySide6.QtCore import Qt
 from app.viewer3d import Viewer3D
+from app.panels.view_panel import ViewPanel
 
 
 class MainWindow(QMainWindow):
@@ -48,8 +49,13 @@ class MainWindow(QMainWindow):
         """Crée les docks de l'application avec
         un QLabel affichant un texte temporaire.
         """
-        self.docks_outils = QDockWidget("Outils", self)
-        self.docks_outils.setWidget(QLabel("Contenu temporaire"))
+        self.docks_outils = QDockWidget("Outils", self) #dock pour les outils 
+        self.panneau_vues = ViewPanel()
+        self.docks_outils.setWidget(self.panneau_vues) # Assigner le panneau de vues au dock
+        self.panneau_vues.dessus_demande.connect(self.vue3d.dessus) # Connecter le signal du panneau de vues à la méthode
+        self.panneau_vues.face_demandee.connect(self.vue3d.face)
+        self.panneau_vues.cote_demande.connect(self.vue3d.cote)
+        self.panneau_vues.recentrer_demande.connect(self.vue3d.recentrer)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.docks_outils)
 
         self.docks_securite = QDockWidget("Sécurité", self)
