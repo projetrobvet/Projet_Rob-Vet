@@ -3,7 +3,7 @@ from PySide6.QtWidgets import QMainWindow
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Assisatant chirurgical")
+        self.setWindowTitle("Assistant chirurgical")
         self.resize(1400, 850)
 
         self._creer_menu()
