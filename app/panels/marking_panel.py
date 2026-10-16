@@ -1,0 +1,44 @@
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QFormLayout, QPushButton, QLabel, QDoubleSpinBox
+from PySide6.QtCore import Signal
+
+
+class MarkingPanel(QWidget):
+    rayon_change = Signal(float)
+    reinitialiser_demande = Signal()
+
+    def __init__(self):
+        """Panneau des réglages du marquage : rayon, réinitialisation, aire."""
+        super().__init__()
+
+        self.rayon = QDoubleSpinBox()
+        self.rayon.setRange(0.5, 30.0)
+        self.rayon.setSingleStep(0.5)
+        self.rayon.setValue(3.0)
+        self.rayon.setSuffix(" mm")
+        self.bouton_reset = QPushButton("Réinitialiser la zone")
+        self.bouton_reset.setProperty("secondaire", True)
+        self.bouton_reset.setMinimumHeight(40)
+        self.label_aire = QLabel("Aire marquée : 0.0 mm²")
+
+        formulaire = QFormLayout()
+        formulaire.addRow("Rayon du pinceau :", self.rayon)
+
+        layout = QVBoxLayout()
+        layout.addLayout(formulaire)
+        layout.addWidget(self.bouton_reset)
+        layout.addWidget(self.label_aire)
+        layout.addStretch()
+        self.setLayout(layout)
+
+        self.rayon.valueChanged.connect(self.rayon_change.emit)
+        self.bouton_reset.clicked.connect(self.reinitialiser_demande.emit)
+
+        self.setEnabled(False)   # actif seulement quand un modèle est chargé
+
+    def preparer(self):
+        """Appelé quand un nouveau modèle est chargé."""
+        self.setEnabled(True)
+        self.afficher_aire(0.0)
+
+    def afficher_aire(self, aire):
+        self.label_aire.setText(f"Aire marquée : {aire:.1f} mm²")

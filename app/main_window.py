@@ -1,12 +1,17 @@
 import os
 
-from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog, QWidget, QVBoxLayout, QMessageBox
-from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog, QWidget, QVBoxLayout, QMessageBox, QToolBar
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QAction, QActionGroup
+from app.icones import icone
 from app.panels.import_panel import ImportPanel
 from app.viewer3d import Viewer3D
 from app.panels.view_panel import ViewPanel
 from app.modules.dicom_loader import decrire_series
 from app.workers import GenerationThread
+from app.panels.import_panel import ImportPanel
+from app.panels.view_panel import ViewPanel
+from app.panels.marking_panel import MarkingPanel
 
 
 class MainWindow(QMainWindow):
@@ -18,6 +23,7 @@ class MainWindow(QMainWindow):
         self.thread_generation = None
         self._creer_menu()
         self._creer_zone_centrale()
+        self._creer_barre_outils()
         self._creer_docks()
         self._creer_barre_etat()
 
@@ -53,14 +59,13 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.vue3d)
 
     def _creer_docks(self):
-        """Crée les docks de l'application avec
-        un QLabel affichant un texte temporaire.
-        """  
-        self.docks_outils = QDockWidget("Outils", self) #dock pour les outils 
+        """Crée les docks : outils, marquage, sécurité, journal."""
+        # ----- Dock Outils : import + vues -----
+        self.docks_outils = QDockWidget("Outils", self)
 
         self.panneau_import = ImportPanel()
         self.panneau_vues = ViewPanel()
-        
+
         conteneur = QWidget()
         layout = QVBoxLayout()
         layout.addWidget(self.panneau_import)
@@ -68,27 +73,43 @@ class MainWindow(QMainWindow):
         conteneur.setLayout(layout)
         self.docks_outils.setWidget(conteneur)
 
+        self.action_importer.triggered.connect(self.panneau_import._choisir_dossier)
         self.panneau_import.dossier_choisi.connect(self._dossier_choisi)
         self.panneau_import.generation_demandee.connect(self._lancer_generation)
-        
-        self.panneau_vues.dessus_demande.connect(self.vue3d.dessus) # Connecter le signal du panneau de vues à la méthode
+
+        self.panneau_vues.dessus_demande.connect(self.vue3d.dessus)
         self.panneau_vues.face_demandee.connect(self.vue3d.face)
         self.panneau_vues.cote_demande.connect(self.vue3d.cote)
         self.panneau_vues.recentrer_demande.connect(self.vue3d.recentrer)
-        self.panneau_import.dossier_choisi.connect(
-                    lambda d: self.statusBar().showMessage(f"Dossier : {d}")
-                )
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.docks_outils)
 
+        # ----- Dock Marquage -----
+        self.docks_marquage = QDockWidget("Marquage", self)
+        self.panneau_marquage = MarkingPanel()
+        self.docks_marquage.setWidget(self.panneau_marquage)
+        self.docks_marquage.setMinimumWidth(240)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.docks_marquage)
+
+        pm = self.panneau_marquage
+        pm.rayon_change.connect(self.vue3d.definir_rayon)
+        pm.reinitialiser_demande.connect(self.vue3d.reinitialiser_zone)
+        self.vue3d.zone_modifiee.connect(pm.afficher_aire)
+        self.vue3d.modele_charge.connect(pm.preparer)
+
+        # ----- Dock Sécurité (provisoire) -----
         self.docks_securite = QDockWidget("Sécurité", self)
         self.docks_securite.setWidget(QLabel("Contenu temporaire"))
+        self.docks_securite.setMinimumWidth(240)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.docks_securite)
 
+        # ----- Dock Journal (provisoire) -----
         self.docks_journal = QDockWidget("Journal", self)
         self.docks_journal.setWidget(QLabel("Contenu temporaire"))
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.docks_journal)
 
+        # ----- Menu Affichage -----
         self.menu_affichage.addAction(self.docks_outils.toggleViewAction())
+        self.menu_affichage.addAction(self.docks_marquage.toggleViewAction())
         self.menu_affichage.addAction(self.docks_securite.toggleViewAction())
         self.menu_affichage.addAction(self.docks_journal.toggleViewAction())
 
@@ -158,3 +179,62 @@ class MainWindow(QMainWindow):
         self.panneau_import.definir_progression(0, "Échec")
         self.statusBar().showMessage("Échec de la génération")
         QMessageBox.critical(self, "Génération impossible", message)
+
+    def _creer_barre_outils(self):
+        """Barre d'outils de marquage : crayon, gomme, annuler, rétablir."""
+        barre = QToolBar("Marquage", self)
+        barre.setIconSize(QSize(24, 24))
+        barre.setMovable(False)
+
+        self.action_crayon = QAction(icone("crayon"), "Marquer la zone (M)", self)
+        self.action_gomme = QAction(icone("gomme"), "Gomme (E)", self)
+        self.action_annuler = QAction(icone("annuler"), "Annuler (Ctrl+Z)", self)
+        self.action_retablir = QAction(icone("retablir"), "Rétablir (Ctrl+Y)", self)
+
+        self.action_crayon.setShortcut("M")
+        self.action_gomme.setShortcut("E")
+        self.action_annuler.setShortcut("Ctrl+Z")
+        self.action_retablir.setShortcut("Ctrl+Y")
+        for action in (self.action_crayon, self.action_gomme,
+                       self.action_annuler, self.action_retablir):
+            action.setToolTip(action.text())
+
+        # crayon et gomme : un seul actif à la fois, ou aucun
+        self.action_crayon.setCheckable(True)
+        self.action_gomme.setCheckable(True)
+        groupe = QActionGroup(self)
+        groupe.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
+        groupe.addAction(self.action_crayon)
+        groupe.addAction(self.action_gomme)
+
+        barre.addAction(self.action_crayon)
+        barre.addAction(self.action_gomme)
+        barre.addSeparator()
+        barre.addAction(self.action_annuler)
+        barre.addAction(self.action_retablir)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, barre)
+
+        self.action_crayon.toggled.connect(self._mode_marquage_change)
+        self.action_gomme.toggled.connect(self._mode_marquage_change)
+        self.action_annuler.triggered.connect(self.vue3d.annuler)
+        self.action_retablir.triggered.connect(self.vue3d.retablir)
+        self.vue3d.modele_charge.connect(self._modele_pret)
+
+        self._outils_marquage = (self.action_crayon, self.action_gomme,
+                                 self.action_annuler, self.action_retablir)
+        for action in self._outils_marquage:
+            action.setEnabled(False)   # actifs seulement quand un modèle est chargé
+
+    def _mode_marquage_change(self):
+        """Crayon ou gomme enclenché : on marque. Aucun : rotation normale."""
+        crayon = self.action_crayon.isChecked()
+        gomme = self.action_gomme.isChecked()
+        self.vue3d.definir_gomme(gomme)
+        self.vue3d.activer_marquage(crayon or gomme)
+
+    def _modele_pret(self):
+        """Un modèle vient d'être chargé : on active les outils, mode marquage coupé."""
+        for action in self._outils_marquage:
+            action.setEnabled(True)
+        self.action_crayon.setChecked(False)
+        self.action_gomme.setChecked(False)

@@ -50,6 +50,11 @@ QProgressBar {
 QProgressBar::chunk { background-color: $accent; border-radius: 3px; }
 
 QToolTip { background-color: $panneau; color: $texte; border: 1px solid $bordure; }
+
+QToolBar { background-color: $panneau; border-bottom: 1px solid $bordure; spacing: 4px; padding: 4px; }
+QToolButton { background-color: transparent; border: 1px solid transparent; border-radius: 6px; padding: 6px; }
+QToolButton:hover { background-color: $fond; border-color: $bordure; }
+QToolButton:checked { background-color: $accent; border-color: $accent; }
 """)
 
 
