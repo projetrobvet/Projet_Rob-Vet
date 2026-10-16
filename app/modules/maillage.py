@@ -4,6 +4,7 @@ Comme les autres modules, pas de PySide6 ici.
 """
 import pyvista as pv
 import SimpleITK as sitk
+import os
 
 
 def recadrer(image, debut, taille):
@@ -44,3 +45,22 @@ def masque_vers_maillage(masque, lissage=True, n_iter=20, pass_band=0.1,
         maillage = maillage.smooth_taubin(n_iter=n_iter, pass_band=pass_band)
 
     return maillage.clean().compute_normals()
+
+
+def sauvegarder_maillage(maillage, chemin):
+    """Enregistre le maillage en .vtp (recommandé) ou .stl."""
+    ext = os.path.splitext(chemin)[1].lower()
+    if ext not in (".vtp", ".stl"):
+        raise ValueError("Format non géré : utilisez .vtp ou .stl")
+    dossier = os.path.dirname(chemin)
+    if dossier:
+        os.makedirs(dossier, exist_ok=True)
+    maillage.save(chemin)
+    return chemin
+
+
+def charger_maillage(chemin):
+    """Relit un maillage enregistré (.vtp ou .stl)."""
+    if not os.path.isfile(chemin):
+        raise ValueError(f"Fichier introuvable : {chemin}")
+    return pv.read(chemin)

@@ -36,7 +36,7 @@ class MainWindow(QMainWindow):
         """Ouvre une boîte de dialogue pour 
         sélectionner un fichier STL et
         charge le modèle dans le Viewer3D."""
-        chemin, _ = QFileDialog.getOpenFileName(self, "Ouvrir un STL", "", "Modèles 3D (*.stl)")
+        chemin, _ = QFileDialog.getOpenFileName(self, "Ouvrir un modèle 3D", "", "Modèles 3D (*.stl *.vtp)")
         if chemin:
             self.vue3d.charger_stl(chemin)
 
