@@ -8,33 +8,53 @@ class ZoneMarquee:
 
     def __init__(self, maillage):
         self.maillage = maillage
-        self.centres = maillage.cell_centers().points          # un point par triangle
-        self.arbre = cKDTree(self.centres)                     # recherche rapide par rayon
+        self.centres = maillage.cell_centers().points
+        self.arbre = cKDTree(self.centres)
         self.aires = maillage.compute_cell_sizes(length=False, volume=False)["Area"]
-        self.masque = np.zeros(maillage.n_cells, dtype=bool)   # True = triangle marqué
+        self.masque = np.zeros(maillage.n_cells, dtype=bool)
         self._annuler = []
         self._retablir = []
+        self._en_trait = False
+        self._trait = []
 
-    def _appliquer(self, point, rayon_mm, valeur):
-        indices = self.arbre.query_ball_point(point, r=rayon_mm)
-        if not indices:
+    def _appliquer(self, points, rayon_mm, valeur):
+        points = np.atleast_2d(np.asarray(points, dtype=float))
+        listes = self.arbre.query_ball_point(points, r=rayon_mm)
+        morceaux = [np.asarray(l, dtype=np.int64) for l in listes if len(l)]
+        if not morceaux:
             return 0
-        indices = np.asarray(indices)
+        indices = np.unique(np.concatenate(morceaux))
         changes = indices[self.masque[indices] != valeur]
         if len(changes) == 0:
             return 0
-        self._annuler.append(changes)
-        self._retablir.clear()
         self.masque[changes] = valeur
+        if self._en_trait:
+            self._trait.append(changes)
+        else:
+            self._annuler.append(changes)
+            self._retablir.clear()
         return len(changes)
 
-    def ajouter(self, point, rayon_mm):
-        """Marque les triangles à moins de rayon_mm du point."""
-        return self._appliquer(point, rayon_mm, True)
+    def ajouter(self, points, rayon_mm):
+        """Marque les triangles à moins de rayon_mm d'un point (ou d'une liste de points)."""
+        return self._appliquer(points, rayon_mm, True)
 
-    def gommer(self, point, rayon_mm):
-        """Démarque les triangles à moins de rayon_mm du point."""
-        return self._appliquer(point, rayon_mm, False)
+    def gommer(self, points, rayon_mm):
+        """Démarque les triangles à moins de rayon_mm d'un point (ou d'une liste de points)."""
+        return self._appliquer(points, rayon_mm, False)
+
+    def commencer_trait(self):
+        """Début d'un glisser : toutes les modifications forment une seule action."""
+        self._en_trait = True
+        self._trait = []
+
+    def terminer_trait(self):
+        """Fin du glisser : enregistre le trait entier comme une action annulable."""
+        self._en_trait = False
+        if self._trait:
+            self._annuler.append(np.concatenate(self._trait))
+            self._retablir.clear()
+        self._trait = []
 
     def annuler(self):
         if not self._annuler:
@@ -56,6 +76,7 @@ class ZoneMarquee:
         self.masque[:] = False
         self._annuler.clear()
         self._retablir.clear()
+        self._trait = []
 
     def aire_mm2(self):
         return float(self.aires[self.masque].sum())
