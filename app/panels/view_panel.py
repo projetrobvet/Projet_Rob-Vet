@@ -30,3 +30,5 @@ class ViewPanel(QWidget):
         bouton_face.setMinimumHeight(40)
         bouton_cote.setMinimumHeight(40)
         bouton_recentrer.setMinimumHeight(40)
+        for bouton in (bouton_dessus, bouton_face, bouton_cote, bouton_recentrer):
+            bouton.setProperty("secondaire", True)
