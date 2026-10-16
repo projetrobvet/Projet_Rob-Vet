@@ -1,6 +1,7 @@
 """Marquage d'une zone sur le maillage (sans Qt)."""
 import numpy as np
 from scipy.spatial import cKDTree
+import pyvista as pv
 
 
 class ZoneMarquee:
@@ -84,3 +85,52 @@ class ZoneMarquee:
     def indices(self):
         """Indices des triangles marqués (format d'échange avec le module trajectoire)."""
         return np.flatnonzero(self.masque)
+
+    
+    def definir_indices(self, indices):
+        """Remplace la zone par une liste de triangles (annulable en une action)."""
+        nouveau = np.zeros_like(self.masque)
+        nouveau[np.asarray(indices, dtype=np.int64)] = True
+        changes = np.flatnonzero(nouveau != self.masque)
+        self.masque[:] = nouveau
+        if len(changes):
+            self._annuler.append(changes)
+            self._retablir.clear()
+
+def extraire_zone(maillage, masque):
+    """Renvoie un maillage contenant uniquement les triangles marqués.
+
+    Géométrie, coordonnées (mm, repère du scanner) et normales sont celles du modèle
+    complet. Chaque triangle garde l'indice qu'il avait dans le modèle d'origine.
+    """
+    indices = np.flatnonzero(masque)
+    if len(indices) == 0:
+        raise ValueError("Aucune zone marquée")
+    aires = maillage.compute_cell_sizes(length=False, volume=False)["Area"]
+
+    grille = maillage.extract_cells(indices)
+    try:
+        sous = grille.extract_surface(algorithm=None)   # PyVista récent
+    except TypeError:
+        sous = grille.extract_surface()                 # PyVista plus ancien
+    if "zone" in sous.cell_data:
+        del sous.cell_data["zone"]
+    sous.cell_data["indice_origine"] = indices
+    sous.field_data["n_cellules_modele"] = np.array([maillage.n_cells])
+    sous.field_data["aire_mm2"] = np.array([float(aires[indices].sum())])
+    sous.field_data["bornes_modele"] = np.array(maillage.bounds, dtype=float)
+    return sous
+
+
+def lire_indices_zone(chemin, maillage):
+    """Relit une zone enregistrée et renvoie les indices de triangles du modèle complet."""
+    sous = pv.read(chemin)
+    if "indice_origine" not in sous.cell_data:
+        raise ValueError("Ce fichier n'est pas une zone enregistrée par l'application "
+                         "(format .vtp requis)")
+    n = int(sous.field_data["n_cellules_modele"][0])
+    bornes = np.asarray(sous.field_data["bornes_modele"], dtype=float)
+    if n != maillage.n_cells or not np.allclose(bornes, maillage.bounds, atol=0.01):
+        raise ValueError("Cette zone ne correspond pas au modèle chargé "
+                         "(nombre de triangles ou position différents)")
+    return np.asarray(sous.cell_data["indice_origine"], dtype=np.int64)

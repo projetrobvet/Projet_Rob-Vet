@@ -9,6 +9,8 @@ from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from app.modules.marquage import ZoneMarquee
+from app.modules.marquage import ZoneMarquee, extraire_zone, lire_indices_zone
+from app.modules.maillage import sauvegarder_maillage
 
 COULEUR_OS = "#b89b6a"     # beige os
 COULEUR_ZONE = "#1f6feb"   # zone marquée (le rouge reste réservé à la sécurité)
@@ -30,6 +32,7 @@ class Viewer3D(QWidget):
         self.zone = None
         self.acteur = None
         self.localisateur = None
+        self.chemin_modele = None
         self.rayon_mm = 3.0
         self.gomme = False
         self.marquage_actif = False
@@ -44,6 +47,7 @@ class Viewer3D(QWidget):
     def charger_stl(self, chemin):
         """Charge un modèle (.vtp ou .stl) et prépare le marquage."""
         maillage = pv.read(chemin)
+        self.chemin_modele = chemin
         self.marquage_actif = False
         self._trait_en_cours = False
         self.plotter.clear()
@@ -121,6 +125,23 @@ class Viewer3D(QWidget):
         if self.zone is not None:
             self.zone.reinitialiser()
             self._rafraichir()
+
+    def exporter_zone(self, chemin):
+        """Enregistre uniquement la zone marquée. Renvoie son nombre de triangles."""
+        if self.zone is None:
+            raise ValueError("Aucun modèle chargé")
+        sous = extraire_zone(self.zone.maillage, self.zone.masque)
+        sauvegarder_maillage(sous, chemin)
+        return sous.n_cells
+
+    def importer_zone(self, chemin):
+        """Recharge une zone enregistrée sur le modèle affiché."""
+        if self.zone is None:
+            raise ValueError("Chargez d'abord le modèle correspondant")
+        indices = lire_indices_zone(chemin, self.zone.maillage)
+        self.zone.definir_indices(indices)
+        self._rafraichir()
+        return len(indices)
 
     def eventFilter(self, source, event):
         """Souris sur la vue 3D : en mode marquage, le clic gauche peint."""

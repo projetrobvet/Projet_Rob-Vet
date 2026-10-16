@@ -38,7 +38,7 @@ class MainWindow(QMainWindow):
         parametres = menu_bar.addMenu("&Paramètres")
         aide = menu_bar.addMenu("&Aide")
         self.action_importer = fichier.addAction("Importer un dossier DICOM")
-        action_stl = fichier.addAction("Ouvrir un modèle STL")
+        action_stl = fichier.addAction("Ouvrir un modèle 3D")
         action_stl.triggered.connect(self._ouvrir_stl)
         quitter = fichier.addAction("Quitter")
         quitter.triggered.connect(self.close)
@@ -93,6 +93,8 @@ class MainWindow(QMainWindow):
         pm = self.panneau_marquage
         pm.rayon_change.connect(self.vue3d.definir_rayon)
         pm.reinitialiser_demande.connect(self.vue3d.reinitialiser_zone)
+        pm.enregistrer_demande.connect(self._enregistrer_zone)
+        pm.charger_demande.connect(self._charger_zone)
         self.vue3d.zone_modifiee.connect(pm.afficher_aire)
         self.vue3d.modele_charge.connect(pm.preparer)
 
@@ -238,3 +240,42 @@ class MainWindow(QMainWindow):
             action.setEnabled(True)
         self.action_crayon.setChecked(False)
         self.action_gomme.setChecked(False)
+
+    def _enregistrer_zone(self):
+        """Enregistre la zone marquée comme un modèle 3D à part."""
+        zone = self.vue3d.zone
+        if zone is None or not zone.masque.any():
+            self.statusBar().showMessage("Aucune zone marquée à enregistrer")
+            return
+        base = self.vue3d.chemin_modele
+        defaut = os.path.splitext(base)[0] + "_zone.vtp" if base else "zone.vtp"
+        chemin, _ = QFileDialog.getSaveFileName(
+            self, "Enregistrer la zone", defaut,
+            "Zone rechargeable (*.vtp);;Zone pour un autre logiciel (*.stl)",
+        )
+        if not chemin:
+            return
+        if not os.path.splitext(chemin)[1]:
+            chemin += ".vtp"
+        try:
+            n = self.vue3d.exporter_zone(chemin)
+        except Exception as e:
+            QMessageBox.critical(self, "Enregistrement impossible", str(e))
+            return
+        self.statusBar().showMessage(f"Zone enregistrée ({n} triangles) : {chemin}")
+
+    def _charger_zone(self):
+        """Recharge une zone enregistrée sur le modèle affiché."""
+        base = self.vue3d.chemin_modele
+        dossier = os.path.dirname(base) if base else ""
+        chemin, _ = QFileDialog.getOpenFileName(
+            self, "Charger une zone", dossier, "Zone enregistrée (*.vtp)"
+        )
+        if not chemin:
+            return
+        try:
+            n = self.vue3d.importer_zone(chemin)
+        except Exception as e:
+            QMessageBox.critical(self, "Chargement impossible", str(e))
+            return
+        self.statusBar().showMessage(f"Zone chargée ({n} triangles) : {chemin}")
