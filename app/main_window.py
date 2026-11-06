@@ -1,6 +1,9 @@
 import os
 
-from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog, QWidget, QVBoxLayout, QMessageBox, QToolBar
+from PySide6.QtWidgets import (
+    QMainWindow, QLabel, QDockWidget, QFileDialog, QWidget, QVBoxLayout,
+    QMessageBox, QToolBar, QTabWidget,
+)
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QAction, QActionGroup
 from app.icones import icone
@@ -8,10 +11,9 @@ from app.panels.import_panel import ImportPanel
 from app.viewer3d import Viewer3D
 from app.panels.view_panel import ViewPanel
 from app.modules.dicom_loader import decrire_series
-from app.workers import GenerationThread
-from app.panels.import_panel import ImportPanel
-from app.panels.view_panel import ViewPanel
+from app.workers import GenerationThread, SimulationThread
 from app.panels.marking_panel import MarkingPanel
+from app.panels.simulation_panel import SimulationPanel
 
 
 class MainWindow(QMainWindow):
@@ -21,6 +23,8 @@ class MainWindow(QMainWindow):
         self.resize(1400, 850)
         self.dossier_dicom = None
         self.thread_generation = None
+        self.thread_simulation = None
+        self._revision_simulation = None
         self._creer_menu()
         self._creer_zone_centrale()
         self._creer_barre_outils()
@@ -38,8 +42,8 @@ class MainWindow(QMainWindow):
         parametres = menu_bar.addMenu("&Paramètres")
         aide = menu_bar.addMenu("&Aide")
         self.action_importer = fichier.addAction("Importer un dossier DICOM")
-        action_stl = fichier.addAction("Ouvrir un modèle 3D")
-        action_stl.triggered.connect(self._ouvrir_stl)
+        self.action_ouvrir_stl = fichier.addAction("Ouvrir un modèle 3D")
+        self.action_ouvrir_stl.triggered.connect(self._ouvrir_stl)
         quitter = fichier.addAction("Quitter")
         quitter.triggered.connect(self.close)
         
@@ -64,11 +68,15 @@ class MainWindow(QMainWindow):
         self.docks_outils = QDockWidget("Outils", self)
 
         self.panneau_import = ImportPanel()
+        self.panneau_simulation = SimulationPanel()
         self.panneau_vues = ViewPanel()
 
+        self.onglets_outils = QTabWidget()
+        self.onglets_outils.addTab(self.panneau_import, "DICOM")
+        self.onglets_outils.addTab(self.panneau_simulation, "Caméra + ICP")
         conteneur = QWidget()
         layout = QVBoxLayout()
-        layout.addWidget(self.panneau_import)
+        layout.addWidget(self.onglets_outils)
         layout.addWidget(self.panneau_vues)
         conteneur.setLayout(layout)
         self.docks_outils.setWidget(conteneur)
@@ -76,6 +84,11 @@ class MainWindow(QMainWindow):
         self.action_importer.triggered.connect(self.panneau_import._choisir_dossier)
         self.panneau_import.dossier_choisi.connect(self._dossier_choisi)
         self.panneau_import.generation_demandee.connect(self._lancer_generation)
+        self.panneau_simulation.simulation_demandee.connect(self._lancer_simulation)
+        self.panneau_simulation.effacer_demande.connect(self._effacer_scan_simule)
+        self.vue3d.modele_charge.connect(
+            lambda: self.panneau_simulation.definir_modele_disponible(True)
+        )
 
         self.panneau_vues.dessus_demande.connect(self.vue3d.dessus)
         self.panneau_vues.face_demandee.connect(self.vue3d.face)
@@ -181,6 +194,62 @@ class MainWindow(QMainWindow):
         self.panneau_import.definir_progression(0, "Échec")
         self.statusBar().showMessage("Échec de la génération")
         QMessageBox.critical(self, "Génération impossible", message)
+
+    def _lancer_simulation(self, config):
+        """Lance la simulation caméra et l'ICP hors du thread de l'interface."""
+        try:
+            points, triangles = self.vue3d.donnees_maillage_simulation()
+        except ValueError as error:
+            QMessageBox.warning(self, "Modèle indisponible", str(error))
+            return
+
+        self._revision_simulation = self.vue3d.revision_modele
+        self.panneau_simulation.definir_en_cours(True)
+        self.thread_simulation = SimulationThread(points, triangles, config)
+        self.thread_simulation.progression.connect(
+            self.panneau_simulation.definir_progression
+        )
+        self.thread_simulation.termine.connect(self._simulation_terminee)
+        self.thread_simulation.erreur.connect(self._simulation_echouee)
+        self.thread_simulation.start()
+        self.statusBar().showMessage("Simulation caméra et recalage ICP en cours…")
+
+    def _simulation_terminee(self, resultat):
+        self.panneau_simulation.definir_en_cours(False)
+        if self._revision_simulation != self.vue3d.revision_modele:
+            self.panneau_simulation.definir_modele_disponible(
+                self.vue3d.zone is not None
+            )
+            self.panneau_simulation.definir_echec(
+                "Le modèle a changé pendant le calcul. Relancez la simulation sur le modèle actuel."
+            )
+            self.statusBar().showMessage("Résultat ignoré : le modèle a changé")
+            return
+        try:
+            self.vue3d.afficher_scan_recale(
+                resultat["scan_points_mm"], resultat["matched_mask"]
+            )
+        except (ValueError, RuntimeError) as error:
+            self.panneau_simulation.definir_echec(str(error))
+            QMessageBox.critical(self, "Affichage impossible", str(error))
+            return
+        self.action_crayon.setChecked(False)
+        self.action_gomme.setChecked(False)
+        self.panneau_simulation.afficher_resultat(resultat)
+        self.statusBar().showMessage(
+            f"Simulation terminée : erreur moyenne {resultat['mean_pose_error_mm']:.2f} mm"
+        )
+
+    def _simulation_echouee(self, message):
+        self.panneau_simulation.definir_en_cours(False)
+        self.panneau_simulation.definir_echec(message)
+        self.statusBar().showMessage("Échec de la simulation caméra/ICP")
+        QMessageBox.critical(self, "Simulation impossible", message)
+
+    def _effacer_scan_simule(self):
+        self.vue3d.effacer_scan_simule()
+        self.panneau_simulation.definir_scan_disponible(False)
+        self.panneau_simulation.etat.setText("Nuage simulé effacé.")
 
     def _creer_barre_outils(self):
         """Barre d'outils de marquage : crayon, gomme, annuler, rétablir."""

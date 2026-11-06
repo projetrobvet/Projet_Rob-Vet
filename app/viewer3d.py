@@ -38,6 +38,8 @@ class Viewer3D(QWidget):
         self.marquage_actif = False
         self._trait_en_cours = False
         self._dernier_point = None
+        self._revision_modele = 0
+        self._acteurs_scan_simule = []
 
         # intercepte la souris sur la vue 3D pour le marquage
         self.plotter.installEventFilter(self)
@@ -48,6 +50,8 @@ class Viewer3D(QWidget):
         """Charge un modèle (.vtp ou .stl) et prépare le marquage."""
         maillage = pv.read(chemin)
         self.chemin_modele = chemin
+        self._revision_modele += 1
+        self._acteurs_scan_simule = []
         self.marquage_actif = False
         self._trait_en_cours = False
         self.plotter.clear()
@@ -77,6 +81,60 @@ class Viewer3D(QWidget):
         self.plotter.enable_eye_dome_lighting()
         self.plotter.reset_camera()
         self.modele_charge.emit()
+
+    @property
+    def revision_modele(self):
+        return self._revision_modele
+
+    def donnees_maillage_simulation(self):
+        """Retourne des copies des sommets (mm) et triangles du modèle affiché."""
+        if self.zone is None:
+            raise ValueError("Chargez un modèle 3D avant de lancer une simulation.")
+        maillage = self.zone.maillage.triangulate(inplace=False)
+        faces = np.asarray(maillage.faces, dtype=np.int64)
+        if not len(faces) or len(faces) % 4:
+            raise ValueError("Le modèle affiché ne contient pas de surface triangulée.")
+        faces = faces.reshape(-1, 4)
+        if np.any(faces[:, 0] != 3):
+            raise ValueError("Le modèle affiché contient des cellules qui ne sont pas triangulaires.")
+        return np.asarray(maillage.points).copy(), faces[:, 1:].copy()
+
+    def afficher_scan_recale(self, points_mm, matched_mask):
+        """Superpose les points ICP recalés au modèle affiché, en coordonnées millimétriques."""
+        points = np.asarray(points_mm, dtype=float)
+        matched = np.asarray(matched_mask, dtype=bool)
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) != len(matched):
+            raise ValueError("Le nuage recalé ou son masque de correspondance est invalide.")
+        if not len(points):
+            raise ValueError("Le nuage recalé ne contient aucun point à afficher.")
+        self.effacer_scan_simule()
+        self.activer_marquage(False)
+        points_correspondants = pv.PolyData(points[matched])
+        points_hors_tolerance = pv.PolyData(points[~matched])
+        if points_correspondants.n_points:
+            self._acteurs_scan_simule.append(self.plotter.add_points(
+                points_correspondants,
+                color="#f0a202",
+                point_size=6,
+                render_points_as_spheres=True,
+                name="scan-simule-correspondant",
+            ))
+        if points_hors_tolerance.n_points:
+            self._acteurs_scan_simule.append(self.plotter.add_points(
+                points_hors_tolerance,
+                color="#dc3545",
+                point_size=6,
+                render_points_as_spheres=True,
+                name="scan-simule-hors-tolerance",
+            ))
+        self.plotter.render()
+
+    def effacer_scan_simule(self):
+        """Retire le nuage simulé sans modifier le modèle ni le marquage."""
+        for acteur in self._acteurs_scan_simule:
+            self.plotter.remove_actor(acteur, render=False)
+        self._acteurs_scan_simule.clear()
+        self.plotter.render()
 
     # ----- vues -----
     def dessus(self):
