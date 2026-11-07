@@ -30,17 +30,18 @@ class SimulationThread(QThread):
     termine = Signal(object)
     erreur = Signal(str)
 
-    def __init__(self, points, triangles, config):
+    def __init__(self, points, triangles, config, roi=None):
         super().__init__()
         self.points = points
         self.triangles = triangles
         self.config = config
+        self.roi = roi
 
     def run(self):
         try:
             mesh = maillage_open3d(self.points, self.triangles)
             result = simuler_et_recaler(
-                mesh, self.config, progression=self.progression.emit
+                mesh, self.config, roi=self.roi, progression=self.progression.emit
             )
             self.termine.emit(result)
         except Exception as error:

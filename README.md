@@ -16,5 +16,13 @@ python -m pip install open3d
 ```
 
 Dans l'application, chargez ou générez d'abord un modèle 3D, puis ouvrez l'onglet
-« Caméra + ICP » dans le panneau Outils. Le scan simulé est superposé au modèle
-dans la vue 3D. Cette simulation synthétique n'est pas calibrée sur une caméra réelle.
+« Caméra + ICP » dans le panneau Outils. Cette simulation synthétique n'est pas
+calibrée sur une caméra réelle.
+
+Pour choisir la surface à scanner, orientez d'abord sa face vers la vue 3D, puis
+cliquez sur « Tracer un rectangle » et faites glisser le rectangle sur cette face.
+La surface sélectionnée est remplie en vert et délimitée par un contour vert foncé :
+il s'agit de la surface à scanner, pas d'une boîte en volume. La marge agrandit
+la surface sélectionnée autour du rectangle. « Effacer le cadrage » permet de
+revenir au modèle entier. Après la simulation, l'onglet central « Scan / superposition ICP »
+compare le scan simulé au modèle et le recalage ICP.

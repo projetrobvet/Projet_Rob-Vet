@@ -1,5 +1,6 @@
 import os
 
+import numpy as np
 from PySide6.QtWidgets import (
     QMainWindow, QLabel, QDockWidget, QFileDialog, QWidget, QVBoxLayout,
     QMessageBox, QToolBar, QTabWidget,
@@ -14,6 +15,8 @@ from app.modules.dicom_loader import decrire_series
 from app.workers import GenerationThread, SimulationThread
 from app.panels.marking_panel import MarkingPanel
 from app.panels.simulation_panel import SimulationPanel
+from app.panels.simulation_comparison import SimulationComparison
+from app.modules.simu_cam import CameraROI
 
 
 class MainWindow(QMainWindow):
@@ -57,10 +60,13 @@ class MainWindow(QMainWindow):
             self.vue3d.charger_stl(chemin)
 
     def _creer_zone_centrale(self):
-        """Crée la zone centrale de l'application avec
-        un Viewer3D pour l'affichage 3D."""
+        """Crée les onglets du modèle et de comparaison des résultats caméra/ICP."""
         self.vue3d = Viewer3D()
-        self.setCentralWidget(self.vue3d)
+        self.panneau_comparaison = SimulationComparison()
+        self.onglets_principaux = QTabWidget()
+        self.onglets_principaux.addTab(self.vue3d, "Modèle + cadrage")
+        self.onglets_principaux.addTab(self.panneau_comparaison, "Scan / superposition ICP")
+        self.setCentralWidget(self.onglets_principaux)
 
     def _creer_docks(self):
         """Crée les docks : outils, marquage, sécurité, journal."""
@@ -85,10 +91,15 @@ class MainWindow(QMainWindow):
         self.panneau_import.dossier_choisi.connect(self._dossier_choisi)
         self.panneau_import.generation_demandee.connect(self._lancer_generation)
         self.panneau_simulation.simulation_demandee.connect(self._lancer_simulation)
-        self.panneau_simulation.effacer_demande.connect(self._effacer_scan_simule)
-        self.vue3d.modele_charge.connect(
-            lambda: self.panneau_simulation.definir_modele_disponible(True)
+        self.panneau_simulation.selection_cadrage_demandee.connect(
+            self._demarrer_cadrage
         )
+        self.panneau_simulation.effacer_cadrage_demande.connect(
+            self._effacer_cadrage
+        )
+        self.vue3d.cadrage_termine.connect(self._cadrage_termine)
+        self.vue3d.modele_charge.connect(self._modele_charge_simulation)
+        self.panneau_simulation.effacer_demande.connect(self._effacer_scan_simule)
 
         self.panneau_vues.dessus_demande.connect(self.vue3d.dessus)
         self.panneau_vues.face_demandee.connect(self.vue3d.face)
@@ -195,7 +206,41 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Échec de la génération")
         QMessageBox.critical(self, "Génération impossible", message)
 
-    def _lancer_simulation(self, config):
+    def _modele_charge_simulation(self):
+        self.panneau_simulation.definir_modele_charge(True)
+        self.panneau_comparaison.effacer()
+        self.onglets_principaux.setCurrentWidget(self.vue3d)
+
+    def _demarrer_cadrage(self, marge_mm):
+        try:
+            self.vue3d.demarrer_selection_cadrage(marge_mm)
+        except ValueError as error:
+            self.panneau_simulation.definir_message_cadrage(str(error))
+
+    def _cadrage_termine(self, donnees, message):
+        if donnees is None:
+            self.panneau_simulation.definir_message_cadrage(message)
+            self.statusBar().showMessage(message)
+            return
+        roi = CameraROI(
+            origin=np.asarray(donnees["origin"]) * 1e-3,
+            basis=np.asarray(donnees["basis"]),
+            minimum=np.asarray(donnees["minimum"]) * 1e-3,
+            maximum=np.asarray(donnees["maximum"]) * 1e-3,
+            camera_position=np.asarray(donnees["camera_position"]) * 1e-3,
+            camera_up=np.asarray(donnees["camera_up"]),
+        )
+        self.panneau_simulation.definir_cadrage(roi, message)
+        self.statusBar().showMessage(message)
+
+    def _effacer_cadrage(self):
+        self.vue3d.effacer_zone_camera()
+        self.panneau_simulation.definir_cadrage(
+            None,
+            "Cadrage effacé. La caméra simule maintenant le modèle entier.",
+        )
+
+    def _lancer_simulation(self, config, donnees_roi):
         """Lance la simulation caméra et l'ICP hors du thread de l'interface."""
         try:
             points, triangles = self.vue3d.donnees_maillage_simulation()
@@ -204,8 +249,9 @@ class MainWindow(QMainWindow):
             return
 
         self._revision_simulation = self.vue3d.revision_modele
+        roi = donnees_roi
         self.panneau_simulation.definir_en_cours(True)
-        self.thread_simulation = SimulationThread(points, triangles, config)
+        self.thread_simulation = SimulationThread(points, triangles, config, roi)
         self.thread_simulation.progression.connect(
             self.panneau_simulation.definir_progression
         )
@@ -226,13 +272,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Résultat ignoré : le modèle a changé")
             return
         try:
-            self.vue3d.afficher_scan_recale(
-                resultat["scan_points_mm"], resultat["matched_mask"]
-            )
+            self.panneau_comparaison.afficher_resultat(resultat)
         except (ValueError, RuntimeError) as error:
             self.panneau_simulation.definir_echec(str(error))
             QMessageBox.critical(self, "Affichage impossible", str(error))
             return
+        self.onglets_principaux.setCurrentWidget(self.panneau_comparaison)
         self.action_crayon.setChecked(False)
         self.action_gomme.setChecked(False)
         self.panneau_simulation.afficher_resultat(resultat)
@@ -248,6 +293,8 @@ class MainWindow(QMainWindow):
 
     def _effacer_scan_simule(self):
         self.vue3d.effacer_scan_simule()
+        self.panneau_comparaison.effacer()
+        self.onglets_principaux.setCurrentWidget(self.vue3d)
         self.panneau_simulation.definir_scan_disponible(False)
         self.panneau_simulation.etat.setText("Nuage simulé effacé.")
 

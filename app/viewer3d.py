@@ -1,14 +1,13 @@
 import numpy as np
 
-from PySide6.QtWidgets import QWidget, QVBoxLayout
-from PySide6.QtCore import Qt, QEvent, Signal
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QRubberBand
+from PySide6.QtCore import Qt, QEvent, Signal, QPoint, QRect
 from pyvistaqt import QtInteractor
 import pyvista as pv
 from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
 from vtkmodules.util.numpy_support import vtk_to_numpy
 
-from app.modules.marquage import ZoneMarquee
 from app.modules.marquage import ZoneMarquee, extraire_zone, lire_indices_zone
 from app.modules.maillage import sauvegarder_maillage
 
@@ -19,6 +18,7 @@ COULEUR_ZONE = "#1f6feb"   # zone marquée (le rouge reste réservé à la sécu
 class Viewer3D(QWidget):
     zone_modifiee = Signal(float)   # aire de la zone marquée, en mm²
     modele_charge = Signal()
+    cadrage_termine = Signal(object, str)
 
     def __init__(self):
         """Vue 3D avec marquage de surface par glisser."""
@@ -40,6 +40,13 @@ class Viewer3D(QWidget):
         self._dernier_point = None
         self._revision_modele = 0
         self._acteurs_scan_simule = []
+        self.zone_camera = None
+        self._acteur_zone_camera = None
+        self._acteur_contour_zone_camera = None
+        self._selection_cadrage_active = False
+        self._debut_cadrage = None
+        self._marge_cadrage_mm = 2.0
+        self._cadre_souris = QRubberBand(QRubberBand.Shape.Rectangle, self.plotter)
 
         # intercepte la souris sur la vue 3D pour le marquage
         self.plotter.installEventFilter(self)
@@ -52,6 +59,11 @@ class Viewer3D(QWidget):
         self.chemin_modele = chemin
         self._revision_modele += 1
         self._acteurs_scan_simule = []
+        self.zone_camera = None
+        self._acteur_zone_camera = None
+        self._acteur_contour_zone_camera = None
+        self._selection_cadrage_active = False
+        self._cadre_souris.hide()
         self.marquage_actif = False
         self._trait_en_cours = False
         self.plotter.clear()
@@ -85,6 +97,155 @@ class Viewer3D(QWidget):
     @property
     def revision_modele(self):
         return self._revision_modele
+
+    def demarrer_selection_cadrage(self, marge_mm):
+        if self.zone is None:
+            raise ValueError("Chargez un modèle 3D avant de cadrer la caméra.")
+        if marge_mm < 0:
+            raise ValueError("La marge de cadrage doit être positive ou nulle.")
+        self.activer_marquage(False)
+        self._marge_cadrage_mm = float(marge_mm)
+        self._debut_cadrage = None
+        self._selection_cadrage_active = True
+        self.plotter.setCursor(Qt.CursorShape.CrossCursor)
+        self.plotter.setFocus()
+        self.cadrage_termine.emit(
+            None,
+            "Faites glisser un rectangle sur la surface à scanner (Échap pour annuler).",
+        )
+
+    def annuler_selection_cadrage(self):
+        self._selection_cadrage_active = False
+        self._debut_cadrage = None
+        self._cadre_souris.hide()
+        self.plotter.setCursor(Qt.CursorShape.ArrowCursor)
+        self.cadrage_termine.emit(None, "Sélection du cadrage annulée.")
+
+    def _creer_cadrage_depuis_rectangle(self, rectangle):
+        bounds = rectangle.normalized().intersected(self.plotter.rect())
+        if bounds.width() < 12 or bounds.height() < 12:
+            raise ValueError("Rectangle trop petit : encadrez une zone plus grande.")
+
+        samples = []
+        for row in np.linspace(bounds.top(), bounds.bottom(), 31):
+            for column in np.linspace(bounds.left(), bounds.right(), 31):
+                point = self._point_sous_mousses(QPoint(int(column), int(row)))
+                if point is not None:
+                    samples.append(point)
+        if len(samples) < 12:
+            raise ValueError(
+                "Pas assez de surface visible dans le rectangle. "
+                "Tournez le modèle vers la caméra, puis réessayez."
+            )
+
+        camera = self.plotter.camera
+        camera_position = np.asarray(camera.GetPosition(), dtype=float)
+        forward = np.asarray(camera.GetFocalPoint(), dtype=float) - camera_position
+        forward_length = np.linalg.norm(forward)
+        if forward_length < 1e-8:
+            raise ValueError("La vue caméra est invalide. Recentrez le modèle et réessayez.")
+        forward /= forward_length
+        camera_up = np.asarray(camera.GetViewUp(), dtype=float)
+        right = np.cross(forward, camera_up)
+        right_length = np.linalg.norm(right)
+        if right_length < 1e-8:
+            raise ValueError("La vue caméra est singulière. Réorientez le modèle et réessayez.")
+        right /= right_length
+        up = np.cross(right, forward)
+        basis = np.column_stack((right, up, forward))
+
+        points = np.asarray(samples, dtype=float)
+        origin = points.mean(axis=0)
+        local_points = (points - origin) @ basis
+        padding = np.array([self._marge_cadrage_mm, self._marge_cadrage_mm, 0.0])
+        minimum = local_points.min(axis=0) - padding
+        maximum = local_points.max(axis=0) + padding
+
+        local_centers = (self.zone.centres - origin) @ basis
+        indices = np.flatnonzero(np.all(
+            (local_centers >= minimum) & (local_centers <= maximum), axis=1
+        ))
+        if len(indices) < 10:
+            raise ValueError(
+                f"Le rectangle ne couvre que {len(indices)} triangles. "
+                "Agrandissez le rectangle ou augmentez la marge."
+            )
+        self.effacer_zone_camera()
+
+        surface = self.zone.maillage.extract_cells(indices).extract_surface()
+        self._acteur_zone_camera = self.plotter.add_mesh(
+            surface,
+            color="#2aa876",
+            opacity=0.75,
+            show_edges=False,
+            name="zone-camera-selectionnee",
+        )
+        contour = surface.extract_feature_edges(
+            boundary_edges=True,
+            feature_edges=False,
+            manifold_edges=False,
+            non_manifold_edges=False,
+        )
+        self._acteur_contour_zone_camera = self.plotter.add_mesh(
+            contour,
+            color="#075c3b",
+            line_width=4,
+            name="contour-surface-camera",
+        )
+        self.zone_camera = {
+            "origin": origin,
+            "basis": basis,
+            "minimum": minimum,
+            "maximum": maximum,
+            "camera_position": camera_position,
+            "camera_up": up,
+            "n_triangles": len(indices),
+        }
+        self.plotter.render()
+        return len(indices)
+
+    def effacer_zone_camera(self):
+        for acteur in (self._acteur_zone_camera, self._acteur_contour_zone_camera):
+            if acteur is not None:
+                self.plotter.remove_actor(acteur, render=False)
+        self._acteur_zone_camera = None
+        self._acteur_contour_zone_camera = None
+        self.zone_camera = None
+        self.plotter.render()
+
+    def _point_sous_mousses(self, position):
+        """Point 3D visible sous une coordonnée souris donnée."""
+        ratio = self.plotter.devicePixelRatioF()
+        x = position.x() * ratio
+        y = (self.plotter.height() - position.y()) * ratio
+        rendu = self.plotter.renderer
+        rendu.SetDisplayPoint(x, y, 0.0)
+        rendu.DisplayToWorld()
+        start = np.asarray(rendu.GetWorldPoint())
+        rendu.SetDisplayPoint(x, y, 1.0)
+        rendu.DisplayToWorld()
+        end = np.asarray(rendu.GetWorldPoint())
+        start = start[:3] / start[3]
+        end = end[:3] / end[3]
+
+        points = vtkPoints()
+        cell_ids = vtkIdList()
+        if not self.localisateur.IntersectWithLine(
+            start.tolist(), end.tolist(), 0.0, points, cell_ids
+        ):
+            return None
+        intersections = vtk_to_numpy(points.GetData())
+        if not len(intersections):
+            return None
+        return intersections[np.argmin(
+            np.linalg.norm(intersections - start, axis=1)
+        )]
+
+    def keyPressEvent(self, event):
+        if self._selection_cadrage_active and event.key() == Qt.Key.Key_Escape:
+            self.annuler_selection_cadrage()
+            return
+        super().keyPressEvent(event)
 
     def donnees_maillage_simulation(self):
         """Retourne des copies des sommets (mm) et triangles du modèle affiché."""
@@ -203,6 +364,44 @@ class Viewer3D(QWidget):
 
     def eventFilter(self, source, event):
         """Souris sur la vue 3D : en mode marquage, le clic gauche peint."""
+        if self._selection_cadrage_active and source is self.plotter:
+            event_type = event.type()
+            if event_type == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self.annuler_selection_cadrage()
+                return True
+            if (event_type == QEvent.Type.MouseButtonPress
+                    and event.button() == Qt.MouseButton.LeftButton):
+                self._debut_cadrage = event.position().toPoint()
+                self._cadre_souris.setGeometry(
+                    QRect(self._debut_cadrage, self._debut_cadrage)
+                )
+                self._cadre_souris.show()
+                return True
+            if event_type == QEvent.Type.MouseMove and self._debut_cadrage is not None:
+                self._cadre_souris.setGeometry(
+                    QRect(self._debut_cadrage, event.position().toPoint()).normalized()
+                )
+                return True
+            if (event_type == QEvent.Type.MouseButtonRelease
+                    and event.button() == Qt.MouseButton.LeftButton
+                    and self._debut_cadrage is not None):
+                rectangle = QRect(
+                    self._debut_cadrage, event.position().toPoint()
+                ).normalized()
+                self._debut_cadrage = None
+                self._cadre_souris.hide()
+                self._selection_cadrage_active = False
+                self.plotter.setCursor(Qt.CursorShape.ArrowCursor)
+                try:
+                    count = self._creer_cadrage_depuis_rectangle(rectangle)
+                    self.cadrage_termine.emit(
+                        self.zone_camera,
+                        f"Surface à scanner sélectionnée : {count} triangles (vert). "
+                        "Retracez un rectangle pour la modifier.",
+                    )
+                except ValueError as error:
+                    self.cadrage_termine.emit(None, str(error))
+                return True
         if self.marquage_actif and source is self.plotter and self.zone is not None:
             type_evt = event.type()
             if (type_evt in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)

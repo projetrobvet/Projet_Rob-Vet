@@ -30,6 +30,17 @@ class CameraConfig:
     seed: int = 0
 
 
+@dataclass(frozen=True)
+class CameraROI:
+    """Boîte de sélection orientée dans le repère du modèle, distances en mètres."""
+    origin: np.ndarray
+    basis: np.ndarray
+    minimum: np.ndarray
+    maximum: np.ndarray
+    camera_position: np.ndarray
+    camera_up: np.ndarray
+
+
 def _require_open3d():
     try:
         import open3d as o3d
@@ -174,15 +185,55 @@ def render_depth_scan(mesh, model_to_camera, config, rng):
     return scan, int(np.count_nonzero(hit)), int(np.count_nonzero(valid))
 
 
-def simuler_scan(mesh, center, config: CameraConfig, rng):
+def camera_pose_from_selection(roi: CameraROI, target, distance):
+    """Oriente la caméra virtuelle vers le centre de la zone sélectionnée."""
+    forward = np.asarray(target, dtype=float) - roi.camera_position
+    forward_length = np.linalg.norm(forward)
+    if forward_length < 1e-8:
+        raise ValueError("La direction de la caméra est indéfinie pour cette sélection.")
+    forward /= forward_length
+    right = np.cross(forward, roi.camera_up)
+    right_length = np.linalg.norm(right)
+    if right_length < 1e-8:
+        raise ValueError(
+            "La direction de vue est singulière. Réorientez le modèle et sélectionnez à nouveau."
+        )
+    right /= right_length
+    up = np.cross(right, forward)
+    camera_to_model = np.eye(4)
+    camera_to_model[:3, :3] = np.column_stack((right, -up, forward))
+    camera_to_model[:3, 3] = target - forward * distance
+    return np.linalg.inv(camera_to_model)
+
+
+def points_dans_roi(points, roi: CameraROI):
+    """Renvoie le masque des points inclus dans la boîte orientée."""
+    local_points = (np.asarray(points) - roi.origin) @ roi.basis
+    return np.all(
+        (local_points >= roi.minimum) & (local_points <= roi.maximum),
+        axis=1,
+    )
+
+
+def simuler_scan(mesh, center, config: CameraConfig, rng, roi=None):
     """Génère une pose caméra et le scan correspondant pour un essai."""
     valider_configuration(config)
-    rotation = random_rotation(rng, 180.0)
-    model_to_camera = np.eye(4)
-    model_to_camera[:3, :3] = rotation
-    model_to_camera[:3, 3] = (
-        np.array([0.0, 0.0, config.distance_mm * 1e-3]) - rotation @ center
-    )
+    if roi is not None:
+        center = roi.origin + np.array([
+            (roi.minimum[0] + roi.maximum[0]) / 2,
+            (roi.minimum[1] + roi.maximum[1]) / 2,
+            (roi.minimum[2] + roi.maximum[2]) / 2,
+        ]) @ roi.basis.T
+        model_to_camera = camera_pose_from_selection(
+            roi, center, config.distance_mm * 1e-3
+        )
+    else:
+        rotation = random_rotation(rng, 180.0)
+        model_to_camera = np.eye(4)
+        model_to_camera[:3, :3] = rotation
+        model_to_camera[:3, 3] = (
+            np.array([0.0, 0.0, config.distance_mm * 1e-3]) - rotation @ center
+        )
     model_to_camera = perturb_camera_pose(
         model_to_camera,
         rng,

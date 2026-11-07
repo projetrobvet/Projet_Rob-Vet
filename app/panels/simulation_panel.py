@@ -1,4 +1,5 @@
 """Réglages et résultats de la simulation caméra virtuelle / ICP."""
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QComboBox,
@@ -17,7 +18,9 @@ from app.modules.simu_cam import CameraConfig
 
 
 class SimulationPanel(QWidget):
-    simulation_demandee = Signal(object)
+    simulation_demandee = Signal(object, object)
+    selection_cadrage_demandee = Signal(float)
+    effacer_cadrage_demande = Signal()
     effacer_demande = Signal()
 
     def __init__(self):
@@ -25,6 +28,7 @@ class SimulationPanel(QWidget):
         self._modele_disponible = False
         self._scan_disponible = False
         self._en_cours = False
+        self._donnees_roi = None
 
         camera_group = QGroupBox("Caméra virtuelle")
         camera_form = QFormLayout()
@@ -41,11 +45,29 @@ class SimulationPanel(QWidget):
         self.distance = self._decimal(70, 500, 150, 5, " mm")
         self.bruit = self._decimal(0, 10, 0.5, 0.1, " mm")
         self.pixels_manquants = self._decimal(0, 99, 3, 1, " %")
-
         camera_form.addRow("Résolution :", self.resolution)
         camera_form.addRow("Distance caméra :", self.distance)
         camera_form.addRow("Bruit de profondeur :", self.bruit)
         camera_form.addRow("Pixels manquants :", self.pixels_manquants)
+
+        zone_group = QGroupBox("Surface à scanner")
+        zone_form = QFormLayout()
+        self.marge_cadrage = self._decimal(0, 50, 2, 0.5, " mm")
+        self.bouton_cadrage = QPushButton("Tracer un rectangle sur le modèle 3D")
+        self.bouton_cadrage.setProperty("secondaire", True)
+        self.bouton_effacer_cadrage = QPushButton("Effacer le cadrage")
+        self.bouton_effacer_cadrage.setProperty("secondaire", True)
+        self.bouton_effacer_cadrage.setEnabled(False)
+        self.label_roi = QLabel(
+            "Orientez la vue vers la face, cliquez sur le bouton, puis faites glisser "
+            "un rectangle sur le modèle. La surface sélectionnée sera remplie en vert."
+        )
+        self.label_roi.setWordWrap(True)
+        zone_form.addRow("Marge autour de la surface :", self.marge_cadrage)
+        zone_form.addRow(self.bouton_cadrage)
+        zone_form.addRow(self.bouton_effacer_cadrage)
+        zone_form.addRow(self.label_roi)
+        zone_group.setLayout(zone_form)
         camera_group.setLayout(camera_form)
 
         icp_group = QGroupBox("Recalage ICP")
@@ -74,7 +96,7 @@ class SimulationPanel(QWidget):
         self.etat = QLabel("Chargez un modèle 3D pour activer la simulation.")
         self.etat.setWordWrap(True)
         self.resultat = QLabel(
-            "Les points simulés seront affichés dans la vue 3D, superposés au modèle."
+            "Après le calcul, le scan et sa superposition au modèle seront affichés côte à côte."
         )
         self.resultat.setWordWrap(True)
 
@@ -86,6 +108,7 @@ class SimulationPanel(QWidget):
 
         layout = QVBoxLayout()
         layout.addWidget(camera_group)
+        layout.addWidget(zone_group)
         layout.addWidget(icp_group)
         layout.addWidget(self.bouton_simuler)
         layout.addWidget(self.progression)
@@ -97,6 +120,12 @@ class SimulationPanel(QWidget):
         self.setLayout(layout)
 
         self.bouton_simuler.clicked.connect(self._demander_simulation)
+        self.bouton_cadrage.clicked.connect(
+            lambda: self.selection_cadrage_demandee.emit(self.marge_cadrage.value())
+        )
+        self.bouton_effacer_cadrage.clicked.connect(
+            self.effacer_cadrage_demande.emit
+        )
         self.bouton_effacer.clicked.connect(self.effacer_demande.emit)
 
     @staticmethod
@@ -123,14 +152,34 @@ class SimulationPanel(QWidget):
         )
         self.progression.setValue(0)
         self.resultat.setText("")
-        self.simulation_demandee.emit(config)
+        self.simulation_demandee.emit(config, self._roi_pour_simulation())
+
+    def _roi_pour_simulation(self):
+        return self._donnees_roi
+
+    def definir_cadrage(self, roi, message):
+        self._donnees_roi = roi
+        self.label_roi.setText(message)
+        self.bouton_effacer_cadrage.setEnabled(roi is not None and not self._en_cours)
+
+    def definir_message_cadrage(self, message):
+        self.label_roi.setText(message)
+
+    def definir_modele_charge(self, disponible):
+        self._modele_disponible = bool(disponible)
+        self._scan_disponible = False
+        self._donnees_roi = None
+        self.label_roi.setText(
+            "Orientez la vue vers la face, cliquez sur « Tracer un rectangle », puis "
+            "faites glisser sur le modèle. La surface sélectionnée sera remplie en vert."
+            if disponible else "Chargez un modèle 3D pour définir un cadrage."
+        )
+        self._mettre_a_jour_boutons()
 
     def definir_modele_disponible(self, disponible):
         self._modele_disponible = bool(disponible)
         self._scan_disponible = False
         self._mettre_a_jour_boutons()
-        if self._modele_disponible and not self._en_cours:
-            self.etat.setText("Modèle prêt. Réglez la caméra puis lancez la simulation.")
 
     def definir_en_cours(self, en_cours):
         self._en_cours = bool(en_cours)
@@ -139,6 +188,9 @@ class SimulationPanel(QWidget):
             self.distance,
             self.bruit,
             self.pixels_manquants,
+            self.marge_cadrage,
+            self.bouton_cadrage,
+            self.bouton_effacer_cadrage,
             self.voxel,
             self.depart_ics,
             self.repetitions,
@@ -156,6 +208,11 @@ class SimulationPanel(QWidget):
     def _mettre_a_jour_boutons(self):
         self.bouton_simuler.setEnabled(self._modele_disponible and not self._en_cours)
         self.bouton_effacer.setEnabled(self._scan_disponible and not self._en_cours)
+        self.bouton_cadrage.setEnabled(self._modele_disponible and not self._en_cours)
+        self.marge_cadrage.setEnabled(self._modele_disponible and not self._en_cours)
+        self.bouton_effacer_cadrage.setEnabled(
+            self._donnees_roi is not None and not self._en_cours
+        )
 
     def definir_progression(self, valeur, message):
         self.progression.setValue(valeur)
@@ -163,7 +220,7 @@ class SimulationPanel(QWidget):
 
     def afficher_resultat(self, result):
         self.progression.setValue(100)
-        self.etat.setText("Simulation terminée. Le nuage est superposé au modèle 3D.")
+        self.etat.setText("Simulation terminée. Le scan et l'ICP sont affichés côte à côte.")
         self.definir_scan_disponible(True)
         self.resultat.setText(
             f"Essais avec erreur de pose < 1 mm : "

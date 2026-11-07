@@ -5,7 +5,9 @@ import numpy as np
 
 from app.modules.simu_cam import (
     CameraConfig,
+    CameraROI,
     _require_open3d,
+    points_dans_roi,
     simuler_scan,
     valider_configuration,
 )
@@ -174,13 +176,37 @@ def _pose_error(estimated, ground_truth, points):
     }
 
 
-def simuler_et_recaler(mesh, config: CameraConfig, progression=None):
+def simuler_et_recaler(mesh, config: CameraConfig, roi=None, progression=None):
     """Simule les acquisitions, exécute l'ICP et retourne le dernier scan recalé."""
     o3d = _require_open3d()
     valider_configuration(config)
-    model = mesh.sample_points_poisson_disk(60000)
+    if roi is not None and not isinstance(roi, CameraROI):
+        raise TypeError("La zone caméra doit être un objet CameraROI valide.")
+    if roi is None:
+        roi_mesh = mesh
+    else:
+        vertices = np.asarray(mesh.vertices)
+        triangles = np.asarray(mesh.triangles)
+        triangle_centers = vertices[triangles].mean(axis=1)
+        selected_triangles = np.flatnonzero(points_dans_roi(triangle_centers, roi))
+        if len(selected_triangles) < 10:
+            raise ValueError(
+                "La boîte caméra ne recouvre pas assez de triangles. "
+                "Agrandissez-la ou repositionnez-la autour du modèle."
+            )
+        roi_mesh = o3d.geometry.TriangleMesh(
+            o3d.utility.Vector3dVector(vertices),
+            o3d.utility.Vector3iVector(triangles[selected_triangles]),
+        )
+        roi_mesh.compute_vertex_normals()
+    model = roi_mesh.sample_points_poisson_disk(60000)
     if len(model.points) < 30:
-        raise ValueError("Le modèle est trop petit pour préparer un nuage ICP.")
+        if roi is None:
+            raise ValueError("Le modèle est trop petit pour préparer un nuage ICP.")
+        raise ValueError(
+            "La zone sélectionnée contient moins de 30 points du modèle. "
+            "Élargissez le rectangle ou augmentez la marge."
+        )
     center = np.asarray(model.points).mean(axis=0)
     model_points = np.asarray(model.points)
     rng = np.random.default_rng(config.seed)
@@ -189,7 +215,23 @@ def simuler_et_recaler(mesh, config: CameraConfig, progression=None):
     result = None
 
     for trial in range(config.trials):
-        scan, ground_truth, n_hits, n_valid = simuler_scan(mesh, center, config, rng)
+        scan, ground_truth, n_hits, n_valid = simuler_scan(
+            mesh, center, config, rng, roi=roi
+        )
+        if roi is not None:
+            camera_to_model = np.linalg.inv(ground_truth)
+            scan_points_model = (
+                camera_to_model[:3, :3] @ np.asarray(scan.points).T
+                + camera_to_model[:3, 3:4]
+            ).T
+            scan = scan.select_by_index(
+                np.flatnonzero(points_dans_roi(scan_points_model, roi))
+            )
+            if len(scan.points) < 30:
+                raise ValueError(
+                    f"La caméra n'a produit que {len(scan.points)} points dans la zone. "
+                    "Élargissez la sélection ou augmentez la résolution."
+                )
         if progression:
             progression(
                 int((trial + 0.1) * 100 / config.trials),
@@ -228,7 +270,7 @@ def simuler_et_recaler(mesh, config: CameraConfig, progression=None):
         aligned_scan = o3d.geometry.PointCloud(scan)
         aligned_scan.transform(np.linalg.inv(estimated))
 
-        transformed_mesh = o3d.geometry.TriangleMesh(mesh)
+        transformed_mesh = o3d.geometry.TriangleMesh(roi_mesh)
         transformed_mesh.transform(estimated)
         scene = o3d.t.geometry.RaycastingScene()
         scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(transformed_mesh))
@@ -236,6 +278,11 @@ def simuler_et_recaler(mesh, config: CameraConfig, progression=None):
             o3d.core.Tensor(np.asarray(scan.points, dtype=np.float32))
         ).numpy() * 1e3
         matched = surface_distances <= config.surface_tolerance_mm
+        camera_to_model = np.linalg.inv(ground_truth)
+        camera_points_in_model = (
+            camera_to_model[:3, :3] @ np.asarray(scan.points).T
+            + camera_to_model[:3, 3:4]
+        ).T
         result = {
             "fitness": metrics["fitness"],
             "rmse_mm": metrics["rmse_mm"],
@@ -253,7 +300,10 @@ def simuler_et_recaler(mesh, config: CameraConfig, progression=None):
             "n_scan": len(scan.points),
             "elapsed_seconds": elapsed,
             "scan_points_mm": np.asarray(aligned_scan.points) * 1e3,
+            "camera_scan_points_mm": camera_points_in_model * 1e3,
             "matched_mask": matched,
+            "model_points_mm": np.asarray(roi_mesh.vertices) * 1e3,
+            "model_triangles": np.asarray(roi_mesh.triangles),
             "trial": trial + 1,
         }
         errors.append(pose)
