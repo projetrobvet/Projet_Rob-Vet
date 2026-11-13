@@ -46,6 +46,22 @@ def masque_vers_maillage(masque, lissage=True, n_iter=20, pass_band=0.1,
 
     return maillage.clean().compute_normals()
 
+def volume_vers_maillage(image, seuil=250, lissage=True, n_iter=20,
+                         pass_band=0.1, plus_grande_composante=True):
+    """Surface extraite directement sur le volume en HU (précision sous le voxel)."""
+    grille = pv.ImageData(dimensions=image.GetSize(),
+                          spacing=image.GetSpacing(),
+                          origin=image.GetOrigin())
+    grille.point_data["hu"] = sitk.GetArrayFromImage(image).ravel()
+    maillage = grille.contour([seuil], scalars="hu", method="flying_edges")
+    if maillage.n_points == 0:
+        raise ValueError(f"Aucune surface au seuil de {seuil} HU : maillage vide")
+    if plus_grande_composante:
+        maillage = maillage.extract_largest()
+    if lissage:
+        maillage = maillage.smooth_taubin(n_iter=n_iter, pass_band=pass_band)
+    return maillage.clean().compute_normals()
+
 
 def sauvegarder_maillage(maillage, chemin):
     """Enregistre le maillage en .vtp (recommandé) ou .stl."""

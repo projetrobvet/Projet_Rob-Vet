@@ -2,9 +2,7 @@
 import SimpleITK as sitk
 
 from app.modules.dicom_loader import decrire_series
-from app.modules.segmentation import seuiller
-from app.modules.maillage import masque_vers_maillage, sauvegarder_maillage
-
+from app.modules.maillage import volume_vers_maillage, sauvegarder_maillage
 
 def serie_principale(dossier):
     """Renvoie (serie_id, nb_coupes) de la série la plus fournie."""
@@ -43,11 +41,8 @@ def generer_modele(dossier, chemin_sortie, seuil_bas=250, seuil_haut=3000,
         z_fin = nb
     image = lire_plage(dossier, serie_id, z_debut, z_fin)
 
-    etape(40, "Seuillage HU...")
-    masque = seuiller(image, seuil_bas, seuil_haut)
-
-    etape(55, "Maillage et lissage...")
-    maillage = masque_vers_maillage(masque)
+    etape(40, "Extraction de la surface...")
+    maillage = volume_vers_maillage(image, seuil_bas)
 
     etape(90, "Sauvegarde...")
     sauvegarder_maillage(maillage, chemin_sortie)
