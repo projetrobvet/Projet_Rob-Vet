@@ -5,10 +5,8 @@ Test de recalage : nuage de points RGB-D (RealSense D405) -> modèle 3D (STL iss
 Quatre commandes :
   capture   acquiert N images de la D405, moyenne la profondeur, isole l'objet, sauve un .ply
   register  recale le .ply sur le STL (multi-départs + ICP point-à-plan) et donne les métriques
-            --select-roi permet de sélectionner une zone du STL avant le recalage
   generate  fabrique un scan virtuel D405 (.ply + pose vraie) depuis le STL, pour tester `register`
   simulate  simule une caméra à profondeur par lancer de rayons sur le STL
-            --select-roi limite la simulation à une zone choisie sur le STL
             et --show visualise le recalage ICP (simulation non calibrée sur une D405 réelle)
 
 Unités internes : mètres. Les sorties sont affichées en mm.
@@ -39,152 +37,6 @@ def load_model(stl_path, unit, n_points=60000):
     mesh.compute_vertex_normals()
     pcd = mesh.sample_points_poisson_disk(n_points)
     return mesh, pcd
-
-
-def select_model_roi(model, mesh, padding_mm, camera_distance_mm=None):
-    """Pick four screen-space corners and retain a padded oriented box around them."""
-    if padding_mm < 0:
-        raise ValueError("--roi-padding doit être positif ou nul.")
-    print("\n--- Sélection de la zone à scanner ---")
-    print("Fenêtre 1/2 : orientez le modèle avec le bouton gauche et zoomez avec la molette.")
-    print("Ajoutez les 4 coins avec Shift + clic gauche, dans l'ordre autour de la zone.")
-    print("Pour annuler un mauvais point : Shift + clic droit (retire le dernier point).")
-    print("La profondeur est calculée autour de la surface sélectionnée avec la marge --roi-padding.")
-    print("Appuyez sur Q. La fenêtre 2/2 montrera le rectangle et le volume retenu.")
-    picker = o3d.visualization.VisualizerWithEditing()
-    if not picker.create_window(
-        window_name="1/2 - Tourner: clic gauche | Ajouter: Shift+clic gauche | Annuler: Shift+clic droit | Q: finir",
-        width=1100, height=800
-    ):
-        raise RuntimeError("Impossible d'ouvrir la fenêtre Open3D de sélection.")
-    picker.add_geometry(model)
-    render_option = picker.get_render_option()
-    render_option.background_color = np.asarray([0.96, 0.96, 0.96])
-    render_option.point_size = 3.0
-    try:
-        picker.run()
-        picked = picker.get_picked_points()
-        camera = picker.get_view_control().convert_to_pinhole_camera_parameters()
-    finally:
-        picker.destroy_window()
-    if len(picked) != 4:
-        raise ValueError(
-            f"Il faut exactement 4 points visibles; {len(picked)} ont été enregistrés. "
-            "Relancez la commande et utilisez Shift+clic droit pour corriger les clics."
-        )
-    if len(set(picked)) != 4:
-        raise ValueError(
-            "Un même point a été sélectionné plusieurs fois. Relancez et choisissez quatre coins distincts."
-        )
-
-    model_points = np.asarray(model.points)
-    camera_to_model = np.linalg.inv(camera.extrinsic)
-    camera_origin = camera_to_model[:3, 3]
-    candidates = model_points[picked]
-    ray_vectors = candidates - camera_origin
-    candidate_distances = np.linalg.norm(ray_vectors, axis=1)
-    ray_directions = ray_vectors / candidate_distances[:, None]
-    rays = np.column_stack((
-        np.repeat(camera_origin[None, :], len(candidates), axis=0),
-        ray_directions
-    )).astype(np.float32)
-    ray_scene = o3d.t.geometry.RaycastingScene()
-    ray_scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
-    hit_distances = ray_scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
-    visibility_tolerance = 0.0015
-    visible = np.isfinite(hit_distances) & (
-        np.abs(hit_distances - candidate_distances) <= visibility_tolerance
-    )
-    for index, (is_visible, hit_distance, candidate_distance) in enumerate(
-        zip(visible, hit_distances, candidate_distances), start=1
-    ):
-        if not is_visible:
-            gap_mm = abs(hit_distance - candidate_distance) * 1e3 if np.isfinite(hit_distance) else float("inf")
-            print(
-                f"Clic {index} rejeté : premier point de surface à {gap_mm:.1f} mm du clic "
-                "(tolérance 1.5 mm). "
-                "Refaites ce clic depuis une vue où la surface est visible."
-            )
-    if not np.all(visible):
-        raise ValueError(
-            "Au moins un point sélectionné n'est pas sur la première surface visible du STL. "
-            "Relancez la sélection en tournant le modèle pour voir directement la zone."
-        )
-    picked_points = candidates
-    right = camera_to_model[:3, 0]
-    up = -camera_to_model[:3, 1]
-    forward = camera_to_model[:3, 2]
-    basis = np.column_stack((right, up, forward))
-    origin = picked_points.mean(axis=0)
-    picked_local = (picked_points - origin) @ basis
-    padding = padding_mm * 1e-3
-    bounds_min = picked_local.min(axis=0) - padding
-    bounds_max = picked_local.max(axis=0) + padding
-    local_points = (model_points - origin) @ basis
-    inside = np.all((local_points >= bounds_min) & (local_points <= bounds_max), axis=1)
-    roi = model.select_by_index(np.flatnonzero(inside))
-    if len(roi.points) < 30:
-        raise ValueError(
-            f"La zone sélectionnée ne contient que {len(roi.points)} points du modèle. "
-            "Élargissez le rectangle ou augmentez --roi-padding."
-        )
-    print(f"ROI : {len(roi.points)} points | marge : {padding_mm:.1f} mm")
-    context = o3d.geometry.PointCloud(model)
-    context.paint_uniform_color([0.72, 0.76, 0.81])
-    roi_preview = o3d.geometry.PointCloud(roi)
-    roi_preview.paint_uniform_color([0.0, 0.78, 0.28])
-    box_corners_local = np.array([
-        [x, y, z] for x in (bounds_min[0], bounds_max[0])
-        for y in (bounds_min[1], bounds_max[1])
-        for z in (bounds_min[2], bounds_max[2])
-    ])
-    box_corners = origin + box_corners_local @ basis.T
-    box_edges = [[0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3],
-                 [2, 6], [3, 7], [4, 5], [4, 6], [5, 7], [6, 7]]
-    box = o3d.geometry.LineSet(
-        o3d.utility.Vector3dVector(box_corners),
-        o3d.utility.Vector2iVector(box_edges)
-    )
-    box.paint_uniform_color([0.0, 0.5, 0.08])
-    outline = o3d.geometry.LineSet(
-        o3d.utility.Vector3dVector(picked_points),
-        o3d.utility.Vector2iVector([[0, 1], [1, 2], [2, 3], [3, 0]])
-    )
-    outline.paint_uniform_color([1.0, 0.1, 0.05])
-    roi_data = dict(
-        origin=origin, basis=basis, minimum=bounds_min, maximum=bounds_max,
-        camera_position=camera_to_model[:3, 3], camera_up=up,
-        picked_points=picked_points
-    )
-    preview_geometries = [context, roi_preview, box, outline]
-    if camera_distance_mm is not None:
-        roi_center = np.asarray(roi.points).mean(axis=0)
-        T_model_camera = camera_pose_from_selection(
-            roi_data, roi_center, camera_distance_mm * 1e-3
-        )
-        camera_to_model = np.linalg.inv(T_model_camera)
-        camera_arrow = o3d.geometry.TriangleMesh.create_arrow(
-            cylinder_radius=0.0012, cone_radius=0.003,
-            cylinder_height=0.018, cone_height=0.008
-        )
-        camera_arrow.paint_uniform_color([0.1, 0.35, 1.0])
-        camera_arrow.transform(camera_to_model)
-        lens = o3d.geometry.TriangleMesh.create_sphere(radius=0.003)
-        lens.paint_uniform_color([0.05, 0.2, 0.9])
-        lens.translate(camera_to_model[:3, 3])
-        camera_axis = o3d.geometry.LineSet(
-            o3d.utility.Vector3dVector([camera_to_model[:3, 3], roi_center]),
-            o3d.utility.Vector2iVector([[0, 1]])
-        )
-        camera_axis.paint_uniform_color([0.1, 0.35, 1.0])
-        preview_geometries.extend([camera_axis, camera_arrow, lens])
-        print(f"Caméra simulée : objectif à {camera_distance_mm:.0f} mm de la ROI; "
-              "flèche bleue = direction de visée.")
-    o3d.visualization.draw_geometries(
-        preview_geometries,
-        window_name="2/2 - ROI | vert = zone ICP | rouge = 4 clics | bleu = objectif et visée"
-    )
-    return roi, roi_data
 
 
 # --------------------------------------------------------------------------- capture
@@ -304,80 +156,48 @@ def _refine(scan, model, voxel, T_init):
     return np.linalg.inv(T), metrics  # T_scan->model inversé = T_cam_model
 
 
-def show_alignment(context_model, roi_model, scan, T, metrics, roi_data=None):
-    if roi_data is not None:
-        context_points = np.asarray(context_model.points)
-        context_local = (context_points - roi_data["origin"]) @ roi_data["basis"]
-        in_roi = np.all(
-            (context_local >= roi_data["minimum"]) &
-            (context_local <= roi_data["maximum"]), axis=1
-        )
-        aligned_context = context_model.select_by_index(np.flatnonzero(~in_roi))
-        aligned_context.transform(T.copy())
-        aligned_context.paint_uniform_color([0.68, 0.72, 0.78])
-    else:
-        aligned_context = o3d.geometry.PointCloud()
-    aligned_roi = o3d.geometry.PointCloud(roi_model).transform(T.copy())
-    aligned_roi.paint_uniform_color([0.05, 0.8, 0.2])
+def show_alignment(model, scan, T, metrics):
+    aligned_model = o3d.geometry.PointCloud(model).transform(T.copy())
+    aligned_model.paint_uniform_color([0.05, 0.8, 0.2])
 
-    distances = np.asarray(scan.compute_point_cloud_distance(aligned_roi))
+    distances = np.asarray(scan.compute_point_cloud_distance(aligned_model))
     matched = distances <= metrics["match_threshold_mm"] * 1e-3
     colors = np.tile([0.95, 0.12, 0.08], (len(scan.points), 1))
     colors[matched] = [1.0, 0.62, 0.02]
     scan.colors = o3d.utility.Vector3dVector(colors)
-
-    geometries = [aligned_roi, scan]
-    if not aligned_context.is_empty():
-        geometries.insert(0, aligned_context)
-    if roi_data is not None:
-        local = np.array([
-            [x, y, z] for x in (roi_data["minimum"][0], roi_data["maximum"][0])
-            for y in (roi_data["minimum"][1], roi_data["maximum"][1])
-            for z in (roi_data["minimum"][2], roi_data["maximum"][2])
-        ])
-        corners = roi_data["origin"] + local @ roi_data["basis"].T
-        corners = (T[:3, :3] @ corners.T).T + T[:3, 3]
-        edges = [[0, 1], [0, 2], [0, 4], [1, 3], [1, 5], [2, 3],
-                 [2, 6], [3, 7], [4, 5], [4, 6], [5, 7], [6, 7]]
-        box = o3d.geometry.LineSet(
-            o3d.utility.Vector3dVector(corners),
-            o3d.utility.Vector2iVector(edges)
-        )
-        box.paint_uniform_color([0.0, 0.48, 0.08])
-        geometries.append(box)
 
     arrow = o3d.geometry.TriangleMesh.create_arrow(
         cylinder_radius=0.0012, cone_radius=0.003,
         cylinder_height=0.018, cone_height=0.008
     )
     arrow.paint_uniform_color([0.1, 0.35, 1.0])
-    geometries.append(arrow)
+    geometries = [aligned_model, scan, arrow]
 
     print("\n--- Résultat ICP (dans la fenêtre 3D) ---")
-    print("Vert = ROI STL | orange = scan apparié | rouge = scan non apparié")
+    print("Vert = STL recalé | orange = scan apparié | rouge = scan non apparié")
     print("Flèche bleue = axe optique de la caméra dans le repère du résultat.")
-    print(f"Correspondances ICP scan→ROI : {np.mean(matched):.1%} "
+    print(f"Correspondances ICP scan→STL : {np.mean(matched):.1%} "
           f"({np.count_nonzero(matched)}/{len(scan.points)} points, seuil "
           f"{metrics['match_threshold_mm']:.2f} mm)")
     print(f"RMSE ICP : {metrics['rmse_mm']:.3f} mm | P95 distance : {metrics['p95_mm']:.3f} mm")
     title = (f"ICP | matching {np.mean(matched):.1%} | RMSE {metrics['rmse_mm']:.2f} mm"
-             " | vert ROI, orange apparié, rouge non apparié, bleu axe caméra")
+             " | vert STL, orange apparié, rouge non apparié, bleu axe caméra")
     o3d.visualization.draw_geometries(geometries, window_name=title)
 
 
-def detailed_icp_report(scan, roi_model, surface_mesh, T, metrics, pose_metrics,
-                        n_hits, n_valid, n_roi_scan, elapsed, threshold_mm,
+def detailed_icp_report(scan, model, surface_mesh, T, metrics, pose_metrics,
+                        n_hits, n_valid, elapsed, threshold_mm,
                         surface_tolerance_mm):
-    aligned_roi = o3d.geometry.PointCloud(roi_model).transform(T.copy())
+    aligned_model = o3d.geometry.PointCloud(model).transform(T.copy())
     aligned_mesh = o3d.geometry.TriangleMesh(surface_mesh).transform(T.copy())
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(aligned_mesh))
     scan_dist = scene.compute_distance(
         o3d.core.Tensor(np.asarray(scan.points, dtype=np.float32))
     ).numpy() * 1e3
-    roi_dist = np.asarray(aligned_roi.compute_point_cloud_distance(scan)) * 1e3
+    model_dist = np.asarray(aligned_model.compute_point_cloud_distance(scan)) * 1e3
     matched_scan = scan_dist <= surface_tolerance_mm
-    matched_roi = roi_dist <= threshold_mm
+    matched_model = model_dist <= threshold_mm
     unmatched_dist = scan_dist[~matched_scan]
     rms_full = float(np.sqrt(np.mean(scan_dist ** 2))) if len(scan_dist) else float("inf")
 
@@ -394,16 +214,15 @@ def detailed_icp_report(scan, roi_model, surface_mesh, T, metrics, pose_metrics,
     print("\n" + "=" * 72)
     print("BILAN QUALITE ICP — dernier essai")
     print("=" * 72)
-    print("Nuage et zone")
+    print("Nuage et modèle")
     print(f"  Rayons ayant touché le STL       : {n_hits}")
     print(f"  Pixels profondeur valides        : {n_valid} ({n_valid / max(n_hits, 1):.1%} des impacts)")
-    print(f"  Points conservés dans la ROI     : {n_roi_scan} "
-          f"({n_roi_scan / max(n_valid, 1):.1%} des pixels valides)")
-    print(f"  Points STL de la ROI             : {len(roi_model.points)}")
+    print(f"  Points du scan                    : {len(scan.points)}")
+    print(f"  Points STL                       : {len(model.points)}")
     print(f"  Durée ICP                         : {elapsed:.2f} s")
     print("Recouvrement scan → surface triangulée du STL")
     print(f"  Tolérance de contact demandée    : {surface_tolerance_mm:.2f} mm")
-    print(f"  Scan → ROI, points appariés      : {np.count_nonzero(matched_scan)}/{len(scan_dist)} "
+    print(f"  Scan → surface STL, points appariés: {np.count_nonzero(matched_scan)}/{len(scan_dist)} "
           f"({match_rate:.1%})")
     print("  Distances au maillage STL exactes (pas au nuage échantillonné)")
     print(f"    Min / moyenne / médiane        : {np.min(scan_dist):.3f} / "
@@ -422,9 +241,9 @@ def detailed_icp_report(scan, roi_model, surface_mesh, T, metrics, pose_metrics,
     print("Comparaison ICP (seuil ICP distinct)")
     print(f"  Seuil ICP utilisé                : {threshold_mm:.2f} mm")
     print(f"  Fitness Open3D (sous-échant.)    : {metrics['fitness']:.1%}")
-    print(f"  ROI → scan à {threshold_mm:.2f} mm       : "
-          f"{np.count_nonzero(matched_roi)}/{len(roi_dist)} "
-          f"({np.mean(matched_roi):.1%})")
+    print(f"  STL → scan à {threshold_mm:.2f} mm : "
+          f"{np.count_nonzero(matched_model)}/{len(model_dist)} "
+          f"({np.mean(matched_model):.1%})")
     print(f"  RMSE ICP (nuages sous-échant.)   : {metrics['rmse_mm']:.3f} mm")
     print(f"  RMSE sur tous les points scan    : {rms_full:.3f} mm")
     print("Vérité terrain (simulation seulement)")
@@ -451,11 +270,7 @@ def pose_error(T_est, T_gt, pts):
 
 
 def cmd_register(a):
-    mesh, full_model = load_model(a.stl, a.unit)
-    model = full_model
-    roi_data = None
-    if a.select_roi:
-        model, roi_data = select_model_roi(model, mesh, a.roi_padding, a.dist)
+    _, model = load_model(a.stl, a.unit)
     scan = o3d.io.read_point_cloud(a.scan)
     if scan.is_empty():
         sys.exit(f"Nuage de scan vide ou illisible : {a.scan}")
@@ -481,7 +296,7 @@ def cmd_register(a):
         json.dump(poses[-1].tolist(), open(a.save_pose, "w"))
         print(f"pose T_cam_model sauvegardée dans {a.save_pose}")
     if a.show:
-        show_alignment(full_model, model, scan, poses[-1], m, roi_data)
+        show_alignment(model, scan, poses[-1], m)
 
 
 # --------------------------------------------------------------------------- simulation
@@ -581,25 +396,7 @@ def render_d405_scan(mesh, T_model_camera, a, rng):
                               y[valid] * depth[valid],
                               depth[valid]), axis=1)
     scan = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(camera_points))
-    model_points = (np.linalg.inv(T_model_camera[:3, :3]) @
-                    (camera_points - T_model_camera[:3, 3]).T).T
-    return scan, model_points, int(np.count_nonzero(hit)), int(np.count_nonzero(valid))
-
-
-def camera_pose_from_selection(roi_data, target, distance):
-    """Aim a virtual pinhole camera from the selected 3D view toward the ROI."""
-    forward = target - roi_data["camera_position"]
-    forward /= np.linalg.norm(forward)
-    up_hint = roi_data["camera_up"]
-    right = np.cross(forward, up_hint)
-    if np.linalg.norm(right) < 1e-8:
-        raise ValueError("La direction de vue est singulière; réorientez le modèle et relancez.")
-    right /= np.linalg.norm(right)
-    up = np.cross(right, forward)
-    camera_to_model = np.eye(4)
-    camera_to_model[:3, :3] = np.column_stack((right, -up, forward))
-    camera_to_model[:3, 3] = target - forward * distance
-    return np.linalg.inv(camera_to_model)
+    return scan, int(np.count_nonzero(hit)), int(np.count_nonzero(valid))
 
 
 def cmd_simulate(a):
@@ -623,11 +420,7 @@ def cmd_simulate(a):
     if a.trials < 1:
         raise ValueError("--trials doit être supérieur ou égal à 1.")
     rng = np.random.default_rng(a.seed)
-    mesh, full_model = load_model(a.stl, a.unit)
-    model = full_model
-    roi_data = None
-    if a.select_roi:
-        model, roi_data = select_model_roi(model, mesh, a.roi_padding, a.dist)
+    mesh, model = load_model(a.stl, a.unit)
     pts = np.asarray(model.points)
     c = pts.mean(0)
     ok, errs = 0, []
@@ -645,29 +438,14 @@ def cmd_simulate(a):
     print("Note : optique par rayons et bruit stéréo simplifié; ce n'est pas un modèle "
           "calibré du capteur D405.")
     for i in range(a.trials):
-        if roi_data is not None:
-            T_gt = camera_pose_from_selection(roi_data, c, a.dist * 1e-3)
-        else:
-            R = random_rotation(rng, a.max_rot)
-            T_gt = np.eye(4)
-            T_gt[:3, :3] = R
-            T_gt[:3, 3] = np.array([0, 0, a.dist * 1e-3]) - R @ c
+        R = random_rotation(rng, a.max_rot)
+        T_gt = np.eye(4)
+        T_gt[:3, :3] = R
+        T_gt[:3, 3] = np.array([0, 0, a.dist * 1e-3]) - R @ c
         T_gt = perturb_camera_pose(
             T_gt, rng, a.pose_translation, a.pose_rotation
         )
-        scan, model_points, n_hits, n_valid = render_d405_scan(mesh, T_gt, a, rng)
-        if roi_data is not None:
-            local_points = (model_points - roi_data["origin"]) @ roi_data["basis"]
-            in_roi = np.all(
-                (local_points >= roi_data["minimum"]) &
-                (local_points <= roi_data["maximum"]), axis=1
-            )
-            scan = scan.select_by_index(np.flatnonzero(in_roi))
-            if len(scan.points) < 30:
-                raise ValueError(
-                    f"Le scan caméra simulé ne contient que {len(scan.points)} points dans la ROI. "
-                    "Augmentez --dist, --roi-padding ou la résolution."
-                )
+        scan, n_hits, n_valid = render_d405_scan(mesh, T_gt, a, rng)
         t0 = time.time()
         T, m = register(scan, model, a.voxel)
         e = pose_error(T, T_gt, pts)
@@ -677,7 +455,7 @@ def cmd_simulate(a):
         fitness_scores.append(m["fitness"])
         rmse_scores.append(m["rmse_mm"])
         elapsed = time.time() - t0
-        last_result = (T, m, e, n_hits, n_valid, len(scan.points), elapsed)
+        last_result = (T, m, e, n_hits, n_valid, elapsed)
         if a.out:
             if not o3d.io.write_point_cloud(a.out, scan):
                 raise OSError(f"Impossible d'écrire le scan simulé : {a.out}")
@@ -686,8 +464,8 @@ def cmd_simulate(a):
               f"(seuil {m['match_threshold_mm']:.2f} mm) "
               f"erreur moy={e['mean_mm']:.2f} mm "
               f"max={e['max_mm']:.2f} mm rot={e['rot_deg']:.2f}° "
-              f"(pixels touchés={n_hits}, valides avant ROI={n_valid}, "
-              f"points ROI={len(scan.points)}, "
+              f"(pixels touchés={n_hits}, valides={n_valid}, "
+              f"points scan={len(scan.points)}, "
               f"rmse={m['rmse_mm']:.2f} mm, {elapsed:.1f}s)")
     if a.out:
         print(f"Scan simulé du dernier essai enregistré : {a.out}")
@@ -696,11 +474,11 @@ def cmd_simulate(a):
           f"max={np.max(errs):.2f} mm | fitness moyen={np.mean(fitness_scores):.1%} | "
           f"RMSE ICP moyenne={np.mean(rmse_scores):.2f} mm")
     if a.show:
-        show_alignment(full_model, model, scan, T, m, roi_data)
-    last_T, last_metrics, last_pose_metrics, last_hits, last_valid, last_roi_count, last_elapsed = last_result
+        show_alignment(model, scan, T, m)
+    last_T, last_metrics, last_pose_metrics, last_hits, last_valid, last_elapsed = last_result
     detailed_icp_report(
         scan, model, mesh, last_T, last_metrics, last_pose_metrics,
-        last_hits, last_valid, last_roi_count, last_elapsed,
+        last_hits, last_valid, last_elapsed,
         last_metrics["match_threshold_mm"], a.surface_tolerance
     )
 
@@ -774,8 +552,6 @@ def main():
     r.add_argument("--gt", help="JSON 4x4 de la pose vraie T_cam_model (optionnel)")
     r.add_argument("--save-pose")
     r.add_argument("--show", action="store_true")
-    r.add_argument("--select-roi", action="store_true", help="sélectionner interactivement la zone du STL avant le recalage")
-    r.add_argument("--roi-padding", type=float, default=2.0, help="marge autour des points sélectionnés, en mm")
     r.set_defaults(f=cmd_register)
 
     s = sub.add_parser("simulate", help="tester l'ICP avec un scan simulé (STL par défaut : vertèbres)")
@@ -814,8 +590,6 @@ def main():
     s.add_argument("--trials", type=int, default=10)
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--show", action="store_true", help="afficher le modèle recalé et le scan simulé")
-    s.add_argument("--select-roi", action="store_true", help="sélectionner interactivement la zone du STL à simuler")
-    s.add_argument("--roi-padding", type=float, default=2.0, help="marge autour des points sélectionnés, en mm")
     s.add_argument("--out", default="scan_simule_d405.ply", help="fichier PLY du dernier scan simulé")
     s.set_defaults(f=cmd_simulate)
 

@@ -1,4 +1,5 @@
 """Recalage ICP et orchestration d'un essai complet de simulation caméra."""
+import os
 import time
 
 import numpy as np
@@ -11,6 +12,39 @@ from app.modules.simu_cam import (
     simuler_scan,
     valider_configuration,
 )
+
+
+def gpu_icp_status():
+    try:
+        import torch
+    except (ImportError, OSError) as error:
+        return False, (
+            f"PyTorch CUDA indisponible ({error}). Installez ou réparez les "
+            "dépendances avec `pip install -r requirements-gpu.txt`."
+        )
+    try:
+        available = torch.cuda.is_available()
+    except RuntimeError as error:
+        return False, f"Initialisation CUDA impossible : {error}"
+    if not available:
+        return False, "PyTorch ne détecte aucun GPU CUDA avec le pilote actuel."
+    return True, ""
+
+
+def _require_torch_cuda():
+    try:
+        import torch
+    except ImportError as error:
+        raise RuntimeError(
+            "Le recalage GPU nécessite PyTorch CUDA. Installez-le avec "
+            "`pip install -r requirements-gpu.txt`."
+        ) from error
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "Aucun GPU CUDA disponible pour le recalage. "
+            "Choisissez le processeur ou vérifiez le pilote NVIDIA."
+        )
+    return torch
 
 
 def maillage_open3d(points, triangles):
@@ -132,11 +166,256 @@ def _refine(scan, model, voxel, initial_transform):
     return np.linalg.inv(transform), metrics
 
 
-def register(scan, model, voxel, n_starts=30, seed=0, progression=None):
+def _gpu_nearest(torch, points, targets, batch_size=2048):
+    distances = []
+    indices = []
+    for start in range(0, len(points), batch_size):
+        batch_distances = torch.cdist(points[start:start + batch_size], targets)
+        batch_minimum, batch_indices = batch_distances.min(dim=1)
+        distances.append(batch_minimum)
+        indices.append(batch_indices)
+    return torch.cat(distances), torch.cat(indices)
+
+
+def _gpu_icp(
+    torch,
+    source,
+    target,
+    target_normals,
+    max_correspondence_distance,
+    initial_transform,
+    max_iteration,
+    robust_kernel=None,
+    evaluation_distance=None,
+):
+    transform = torch.as_tensor(
+        initial_transform, dtype=source.dtype, device=source.device
+    )
+    identity = torch.eye(3, dtype=source.dtype, device=source.device)
+    diagonal = torch.diag(
+        torch.tensor(
+            [1e-8, 1e-8, 1e-8, 1e-6, 1e-6, 1e-6],
+            dtype=source.dtype,
+            device=source.device,
+        )
+    )
+
+    for _ in range(max_iteration):
+        aligned = source @ transform[:3, :3].T + transform[:3, 3]
+        distances, indices = _gpu_nearest(torch, aligned, target)
+        inliers = distances <= max_correspondence_distance
+        if int(inliers.sum().item()) < 6:
+            break
+        points = aligned[inliers]
+        matched = target[indices[inliers]]
+        normals = target_normals[indices[inliers]]
+        residual = ((points - matched) * normals).sum(dim=1)
+        jacobian = torch.cat(
+            (torch.linalg.cross(points, normals, dim=1), normals), dim=1
+        )
+        weights = torch.ones_like(residual)
+        if robust_kernel is not None:
+            normalized = residual / robust_kernel
+            weights = (1 - normalized.square()).clamp_min(0).square()
+        active = weights > 1e-8
+        if int(active.sum().item()) < 6:
+            break
+        jacobian = jacobian[active]
+        residual = residual[active]
+        weights = weights[active]
+        weighted_jacobian = jacobian * weights.sqrt()[:, None]
+        normal_matrix = weighted_jacobian.T @ weighted_jacobian + diagonal
+        right_hand_side = -(jacobian.T @ (weights * residual))
+        update = torch.linalg.solve(normal_matrix, right_hand_side)
+
+        omega = update[:3]
+        angle = torch.linalg.vector_norm(omega)
+        x, y, z = omega.unbind()
+        skew = torch.stack((
+            torch.stack((x * 0, -z, y)),
+            torch.stack((z, y * 0, -x)),
+            torch.stack((-y, x, z * 0)),
+        ))
+        safe_angle = angle.clamp_min(1e-8)
+        sine_scale = torch.where(
+            angle < 1e-4, 1 - angle.square() / 6, torch.sin(angle) / safe_angle
+        )
+        cosine_scale = torch.where(
+            angle < 1e-4,
+            0.5 - angle.square() / 24,
+            (1 - torch.cos(angle)) / safe_angle.square(),
+        )
+        rotation = identity + sine_scale * skew + cosine_scale * (skew @ skew)
+        delta = torch.eye(4, dtype=source.dtype, device=source.device)
+        delta[:3, :3] = rotation
+        delta[:3, 3] = update[3:]
+        transform = delta @ transform
+        if float(torch.linalg.vector_norm(update).item()) < 1e-7:
+            break
+
+    aligned = source @ transform[:3, :3].T + transform[:3, 3]
+    distances, _ = _gpu_nearest(torch, aligned, target)
+    inliers = distances <= (
+        max_correspondence_distance
+        if evaluation_distance is None
+        else evaluation_distance
+    )
+    fitness = float(inliers.float().mean().item())
+    rmse = (
+        float(distances[inliers].square().mean().sqrt().item())
+        if bool(inliers.any().item())
+        else float("inf")
+    )
+    return transform.cpu().numpy(), fitness, rmse
+
+
+def _gpu_multistart(scan, model, voxel, n_starts, seed, progression=None):
+    o3d = _require_open3d()
+    torch = _require_torch_cuda()
+    device = torch.device("cuda")
+    coarse_voxel = voxel * 1.5
+
+    def prepare(point_cloud):
+        downsampled = point_cloud.voxel_down_sample(coarse_voxel)
+        downsampled.estimate_normals(
+            o3d.geometry.KDTreeSearchParamHybrid(radius=coarse_voxel * 3, max_nn=30)
+        )
+        return downsampled
+
+    sampled_scan, sampled_model = prepare(scan), prepare(model)
+    if len(sampled_scan.points) < 30 or len(sampled_model.points) < 30:
+        raise ValueError(
+            "La taille des voxels est trop élevée pour ce modèle ou ce scan. "
+            "Réduisez la taille des voxels dans les réglages ICP."
+        )
+    source = torch.as_tensor(
+        np.asarray(sampled_scan.points), dtype=torch.float32, device=device
+    )
+    target = torch.as_tensor(
+        np.asarray(sampled_model.points), dtype=torch.float32, device=device
+    )
+    target_normals = torch.as_tensor(
+        np.asarray(sampled_model.normals), dtype=torch.float32, device=device
+    )
+    scan_center = np.asarray(sampled_scan.points).mean(axis=0)
+    model_center = np.asarray(sampled_model.points).mean(axis=0)
+    rng = np.random.default_rng(seed)
+    candidates = []
+    for index in range(n_starts):
+        rotation = np.eye(3) if index == 0 else _random_rotation(rng, 180.0)
+        initial = np.eye(4)
+        initial[:3, :3] = rotation
+        initial[:3, 3] = model_center - rotation @ scan_center
+        transform, fitness, rmse = _gpu_icp(
+            torch,
+            source,
+            target,
+            target_normals,
+            voxel * 4,
+            initial,
+            max_iteration=30,
+            evaluation_distance=voxel * 1.5,
+        )
+        candidates.append((fitness, -rmse, transform))
+        if progression:
+            progression(index + 1)
+    candidates.sort(key=lambda candidate: (candidate[0], candidate[1]), reverse=True)
+    return [candidate[2] for candidate in candidates[:5]]
+
+
+def _gpu_refine(scan, model, voxel, initial_transform):
+    o3d = _require_open3d()
+    torch = _require_torch_cuda()
+    device = torch.device("cuda")
+    fine_voxel = voxel / 2
+    sampled_scan = scan.voxel_down_sample(fine_voxel)
+    sampled_scan.estimate_normals(
+        o3d.geometry.KDTreeSearchParamHybrid(radius=fine_voxel * 4, max_nn=30)
+    )
+    sampled_model = model.voxel_down_sample(fine_voxel)
+    sampled_model.estimate_normals(
+        o3d.geometry.KDTreeSearchParamHybrid(radius=fine_voxel * 4, max_nn=30)
+    )
+    source = torch.as_tensor(
+        np.asarray(sampled_scan.points), dtype=torch.float32, device=device
+    )
+    target = torch.as_tensor(
+        np.asarray(sampled_model.points), dtype=torch.float32, device=device
+    )
+    target_normals = torch.as_tensor(
+        np.asarray(sampled_model.normals), dtype=torch.float32, device=device
+    )
+    transform = initial_transform
+    for threshold, iterations in (
+        (voxel * 3, 50),
+        (voxel * 1.5, 50),
+        (voxel * 0.75, 100),
+    ):
+        transform, _, _ = _gpu_icp(
+            torch,
+            source,
+            target,
+            target_normals,
+            threshold,
+            transform,
+            max_iteration=iterations,
+            robust_kernel=threshold,
+        )
+
+    aligned = source @ torch.as_tensor(
+        transform[:3, :3], dtype=source.dtype, device=device
+    ).T + torch.as_tensor(transform[:3, 3], dtype=source.dtype, device=device)
+    distances, _ = _gpu_nearest(torch, aligned, target)
+    match_threshold = voxel * 1.5
+    inliers = distances <= match_threshold
+    metrics = {
+        "fitness": float(inliers.float().mean().item()),
+        "rmse_mm": (
+            float(distances[inliers].square().mean().sqrt().item()) * 1e3
+            if bool(inliers.any().item())
+            else float("inf")
+        ),
+        "p95_mm": float(torch.quantile(distances, 0.95).item()) * 1e3,
+        "match_threshold_mm": match_threshold * 1e3,
+    }
+    return np.linalg.inv(transform), metrics
+
+
+def _register_gpu(scan, model, voxel, n_starts, seed, progression=None):
+    _require_torch_cuda()
+    if len(scan.points) < 30 or len(model.points) < 30:
+        raise ValueError("Le recalage ICP nécessite au moins 30 points dans chaque nuage.")
+    candidates = _gpu_multistart(
+        scan, model, voxel, n_starts, seed, progression
+    )
+    best = None
+    for initial_transform in candidates:
+        transform, metrics = _gpu_refine(scan, model, voxel, initial_transform)
+        score = metrics["fitness"] - metrics["rmse_mm"] / 3
+        if best is None or score > best[0]:
+            best = (score, transform, metrics)
+    if best is None:
+        raise RuntimeError("Le recalage ICP GPU n'a pas produit de pose exploitable.")
+    return best[1], best[2]
+
+
+def register(
+    scan,
+    model,
+    voxel,
+    n_starts=30,
+    seed=0,
+    progression=None,
+    compute_backend="cpu",
+):
     """Aligne le scan caméra sur le modèle et retourne la pose modèle-vers-caméra."""
     o3d = _require_open3d()
     if len(scan.points) < 30 or len(model.points) < 30:
         raise ValueError("Le recalage ICP nécessite au moins 30 points dans chaque nuage.")
+    if compute_backend == "gpu":
+        return _register_gpu(scan, model, voxel, n_starts, seed, progression)
+    if compute_backend != "cpu":
+        raise ValueError("Le backend ICP doit être « cpu » ou « gpu ».")
     scan = o3d.geometry.PointCloud(scan)
     scan.estimate_normals(
         o3d.geometry.KDTreeSearchParamHybrid(radius=voxel * 2.5, max_nn=30)
@@ -153,6 +432,97 @@ def register(scan, model, voxel, n_starts=30, seed=0, progression=None):
     if best is None:
         raise RuntimeError("L'ICP n'a pas produit de pose exploitable.")
     return best[1], best[2]
+
+
+def recaler_scan_fichier(
+    mesh,
+    chemin_scan,
+    unite,
+    voxel_mm,
+    n_starts,
+    compute_backend="cpu",
+    progression=None,
+):
+    """Recale un nuage PLY/PCD sur le maillage, dont les coordonnées sont en mm."""
+    o3d = _require_open3d()
+    facteurs = {"m": 1.0, "cm": 1e-2, "mm": 1e-3}
+    if unite not in facteurs:
+        raise ValueError("L'unité du nuage doit être m, cm ou mm.")
+    if not os.path.isfile(chemin_scan):
+        raise ValueError(f"Fichier de scan introuvable : {chemin_scan}")
+    if os.path.splitext(chemin_scan)[1].lower() not in (".ply", ".pcd"):
+        raise ValueError("Format de scan non géré : choisissez un fichier .ply ou .pcd.")
+    if voxel_mm <= 0 or n_starts < 1:
+        raise ValueError("La taille des voxels et le nombre de départs ICP doivent être positifs.")
+
+    scan_lu = o3d.io.read_point_cloud(chemin_scan)
+    if scan_lu.is_empty():
+        raise ValueError(f"Le fichier ne contient aucun nuage lisible : {chemin_scan}")
+    points = np.asarray(scan_lu.points)
+    points = points[np.isfinite(points).all(axis=1)] * facteurs[unite]
+    if len(points) < 30:
+        raise ValueError(
+            "Le scan doit contenir au moins 30 points 3D valides après filtrage."
+        )
+    scan = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(points))
+    model = mesh.sample_points_poisson_disk(60000)
+    if len(model.points) < 30:
+        raise ValueError("Le modèle contient trop peu de points pour le recalage ICP.")
+
+    started = time.perf_counter()
+    voxel = voxel_mm * 1e-3
+
+    def update_search(completed_starts):
+        if progression:
+            percentage = int(85 * completed_starts / n_starts)
+            progression(
+                percentage,
+                f"Recherche ICP — départ {completed_starts}/{n_starts}",
+            )
+
+    model_to_scan, metrics = register(
+        scan,
+        model,
+        voxel,
+        n_starts=n_starts,
+        progression=update_search,
+        compute_backend=compute_backend,
+    )
+    aligned_scan = o3d.geometry.PointCloud(scan)
+    aligned_scan.transform(np.linalg.inv(model_to_scan))
+
+    transformed_mesh = o3d.geometry.TriangleMesh(mesh)
+    transformed_mesh.transform(model_to_scan)
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.t.geometry.TriangleMesh.from_legacy(transformed_mesh)
+    )
+    distances_mm = scene.compute_distance(
+        o3d.core.Tensor(points.astype(np.float32))
+    ).numpy() * 1e3
+    matched = distances_mm <= metrics["match_threshold_mm"]
+
+    if progression:
+        progression(100, "Recalage du scan terminé")
+    return {
+        "source": "fichier",
+        "file_name": os.path.basename(chemin_scan),
+        "compute_backend": compute_backend,
+        "fitness": metrics["fitness"],
+        "rmse_mm": metrics["rmse_mm"],
+        "p95_mm": metrics["p95_mm"],
+        "match_threshold_mm": metrics["match_threshold_mm"],
+        "surface_match_rate": float(np.mean(matched)),
+        "surface_mean_mm": float(np.mean(distances_mm)),
+        "surface_p95_mm": float(np.percentile(distances_mm, 95)),
+        "n_scan": len(points),
+        "elapsed_seconds": time.perf_counter() - started,
+        "scan_points_mm": np.asarray(aligned_scan.points) * 1e3,
+        "camera_scan_points_mm": points * 1e3,
+        "matched_mask": matched,
+        "model_points_mm": np.asarray(mesh.vertices) * 1e3,
+        "model_triangles": np.asarray(mesh.triangles),
+    }
 
 
 def _pose_error(estimated, ground_truth, points):
@@ -187,8 +557,28 @@ def simuler_et_recaler(mesh, config: CameraConfig, roi=None, progression=None):
     else:
         vertices = np.asarray(mesh.vertices)
         triangles = np.asarray(mesh.triangles)
-        triangle_centers = vertices[triangles].mean(axis=1)
-        selected_triangles = np.flatnonzero(points_dans_roi(triangle_centers, roi))
+        if roi.selected_triangles is None:
+            triangle_centers = vertices[triangles].mean(axis=1)
+            selected_triangles = np.flatnonzero(
+                points_dans_roi(triangle_centers, roi)
+            )
+        else:
+            selected_triangles = np.asarray(
+                roi.selected_triangles, dtype=np.int64
+            )
+            if selected_triangles.ndim != 1:
+                raise ValueError(
+                    "La sélection caméra contient des triangles invalides. "
+                    "Refaites le cadrage sur le modèle."
+                )
+            selected_triangles = np.unique(selected_triangles)
+            if (len(selected_triangles) == 0
+                    or np.any(selected_triangles < 0)
+                    or np.any(selected_triangles >= len(triangles))):
+                raise ValueError(
+                    "La sélection caméra contient des triangles invalides. "
+                    "Refaites le cadrage sur le modèle."
+                )
         if len(selected_triangles) < 10:
             raise ValueError(
                 "La boîte caméra ne recouvre pas assez de triangles. "
@@ -216,9 +606,13 @@ def simuler_et_recaler(mesh, config: CameraConfig, roi=None, progression=None):
 
     for trial in range(config.trials):
         scan, ground_truth, n_hits, n_valid = simuler_scan(
-            mesh, center, config, rng, roi=roi
+            roi_mesh if roi is not None and roi.selected_triangles is not None else mesh,
+            center,
+            config,
+            rng,
+            roi=roi,
         )
-        if roi is not None:
+        if roi is not None and roi.selected_triangles is None:
             camera_to_model = np.linalg.inv(ground_truth)
             scan_points_model = (
                 camera_to_model[:3, :3] @ np.asarray(scan.points).T
@@ -256,6 +650,7 @@ def simuler_et_recaler(mesh, config: CameraConfig, roi=None, progression=None):
             n_starts=config.multistart_count,
             seed=config.seed + trial,
             progression=update_search,
+            compute_backend=config.compute_backend,
         )
         elapsed = time.perf_counter() - started
         pose = _pose_error(estimated, ground_truth, model_points)
@@ -284,6 +679,7 @@ def simuler_et_recaler(mesh, config: CameraConfig, roi=None, progression=None):
             + camera_to_model[:3, 3:4]
         ).T
         result = {
+            "compute_backend": config.compute_backend,
             "fitness": metrics["fitness"],
             "rmse_mm": metrics["rmse_mm"],
             "p95_mm": metrics["p95_mm"],

@@ -15,20 +15,22 @@ class SimulationComparison(QWidget):
 
         scan_group = QWidget()
         scan_layout = QVBoxLayout(scan_group)
-        scan_layout.addWidget(QLabel("Scan caméra simulé (repère du modèle)"))
-        scan_layout.addWidget(QLabel("Bleu : points capturés par la caméra virtuelle."))
+        self.titre_scan = QLabel("Nuage caméra importé ou simulé")
+        self.description_scan = QLabel("Bleu : points dans le repère d'acquisition.")
+        scan_layout.addWidget(self.titre_scan)
+        scan_layout.addWidget(self.description_scan)
         scan_layout.addWidget(self.vue_scan)
 
         overlay_group = QWidget()
         overlay_layout = QVBoxLayout(overlay_group)
         overlay_layout.addWidget(QLabel("Modèle et recalage ICP"))
         overlay_layout.addWidget(QLabel(
-            "Beige : modèle · orange : proche · rouge : écart > 1 mm."
+            "Beige : modèle · orange : proche de la surface · rouge : écart supérieur au seuil ICP."
         ))
         overlay_layout.addWidget(self.vue_superposition)
 
         self.message = QLabel(
-            "Lancez une simulation depuis l'onglet « Caméra + ICP » pour afficher les deux vues."
+            "Lancez une simulation ou importez un scan dans l'onglet « Caméra + ICP »."
         )
         self.message.setWordWrap(True)
         views = QHBoxLayout()
@@ -43,6 +45,16 @@ class SimulationComparison(QWidget):
         self.vue_scan.clear()
         self.vue_superposition.clear()
         self.message.hide()
+        if result.get("source") == "fichier":
+            self.titre_scan.setText(f"Scan importé : {result['file_name']}")
+            self.description_scan.setText(
+                "Bleu : points du fichier avant application de la pose ICP."
+            )
+        else:
+            self.titre_scan.setText("Scan caméra simulé")
+            self.description_scan.setText(
+                "Bleu : scan replacé dans le repère du modèle par la pose simulée connue."
+            )
 
         scan = pv.PolyData(np.asarray(result["camera_scan_points_mm"]))
         self.vue_scan.add_points(

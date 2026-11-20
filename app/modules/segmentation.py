@@ -23,18 +23,6 @@ def seuiller(image, seuil_bas=250, seuil_haut=3000):
     )
 
 
-def garder_plus_grande_composante(masque):
-    """Ne garde que le plus gros bloc connecté du masque.
-
-    Supprime les petits îlots (bruit, table, objets isolés).
-    Attention : sur un volume très grand, cette opération est lourde
-    en mémoire. Recadrez d'abord sur la zone utile si besoin.
-    """
-    composantes = sitk.ConnectedComponent(masque)
-    triees = sitk.RelabelComponent(composantes, sortByObjectSize=True)
-    return sitk.BinaryThreshold(triees, 1, 1, 1, 0)
-
-
 def statistiques(masque):
     """Renvoie le nombre de voxels à 1 et leur volume en mm3."""
     filtre = sitk.StatisticsImageFilter()

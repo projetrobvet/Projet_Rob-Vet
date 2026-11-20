@@ -12,11 +12,21 @@ from app.panels.import_panel import ImportPanel
 from app.viewer3d import Viewer3D
 from app.panels.view_panel import ViewPanel
 from app.modules.dicom_loader import decrire_series
-from app.workers import GenerationThread, SimulationThread
+from app.workers import (
+    GenerationThread,
+    L515FusionThread,
+    PointCloudConversionThread,
+    RegistrationThread,
+    SimulationThread,
+    RealSenseL515CameraThread,
+    XtionCameraThread,
+)
 from app.panels.marking_panel import MarkingPanel
 from app.panels.simulation_panel import SimulationPanel
 from app.panels.simulation_comparison import SimulationComparison
+from app.panels.point_cloud_preview import PointCloudPreviewDialog
 from app.modules.simu_cam import CameraROI
+from app.preferences import render_backend, set_render_backend
 
 
 class MainWindow(QMainWindow):
@@ -27,7 +37,16 @@ class MainWindow(QMainWindow):
         self.dossier_dicom = None
         self.thread_generation = None
         self.thread_simulation = None
+        self.thread_recalage = None
+        self.thread_xtion = None
+        self.thread_conversion_xtion = None
+        self.thread_fusion_l515 = None
+        self._apercu_l515_dialog = None
         self._revision_simulation = None
+        self._revision_recalage = None
+        self._erreur_xtion = None
+        self._fermeture_apres_xtion = False
+        self._fermeture_apres_fusion = False
         self._creer_menu()
         self._creer_zone_centrale()
         self._creer_barre_outils()
@@ -49,6 +68,54 @@ class MainWindow(QMainWindow):
         self.action_ouvrir_stl.triggered.connect(self._ouvrir_stl)
         quitter = fichier.addAction("Quitter")
         quitter.triggered.connect(self.close)
+
+        menu_rendu = parametres.addMenu("Rendu 3D")
+        groupe_rendu = QActionGroup(self)
+        groupe_rendu.setExclusive(True)
+        self.action_rendu_gpu = QAction("GPU (OpenGL)", self)
+        self.action_rendu_cpu = QAction("CPU (rendu logiciel)", self)
+        for action in (self.action_rendu_gpu, self.action_rendu_cpu):
+            action.setCheckable(True)
+            groupe_rendu.addAction(action)
+            menu_rendu.addAction(action)
+        mode = render_backend()
+        self.action_rendu_gpu.setChecked(mode == "gpu")
+        self.action_rendu_cpu.setChecked(mode == "cpu")
+        self.action_rendu_gpu.triggered.connect(
+            lambda: self._choisir_mode_rendu("gpu")
+        )
+        self.action_rendu_cpu.triggered.connect(
+            lambda: self._choisir_mode_rendu("cpu")
+        )
+        menu_rendu.addSeparator()
+        info_calcul = menu_rendu.addAction("Répartition CPU/GPU")
+        info_calcul.triggered.connect(self._afficher_repartition_calculs)
+
+    def _choisir_mode_rendu(self, mode):
+        if render_backend() == mode:
+            return
+        set_render_backend(mode)
+        QMessageBox.information(
+            self,
+            "Redémarrage nécessaire",
+            "Le mode de rendu a été enregistré. Fermez puis relancez "
+            "l’application pour l’appliquer. Le mode GPU utilise le pilote "
+            "OpenGL choisi par le système; il ne sélectionne pas directement "
+            "une carte précise. Sous Windows, pour privilégier la RTX, "
+            "choisissez l’exécutable Python de l’application dans "
+            "Paramètres > Système > Affichage > Graphiques > Hautes performances.",
+        )
+
+    def _afficher_repartition_calculs(self):
+        QMessageBox.information(
+            self,
+            "Répartition CPU/GPU",
+            "Affichage 3D : OpenGL matériel par défaut (ou rendu logiciel CPU "
+            "si ce mode est choisi).\n\n"
+            "Lecture DICOM, segmentation, maillage et lancer de rayons caméra : "
+            "CPU. Le recalage ICP utilise le CPU par défaut, ou le GPU CUDA si "
+            "les dépendances GPU sont installées et le mode GPU sélectionné.",
+        )
         
 
     def _ouvrir_stl(self):
@@ -91,6 +158,25 @@ class MainWindow(QMainWindow):
         self.panneau_import.dossier_choisi.connect(self._dossier_choisi)
         self.panneau_import.generation_demandee.connect(self._lancer_generation)
         self.panneau_simulation.simulation_demandee.connect(self._lancer_simulation)
+        self.panneau_simulation.scan_import_demandee.connect(
+            self._lancer_recalage_fichier
+        )
+        self.panneau_simulation.xtion_demarrage_demandee.connect(self._demarrer_xtion)
+        self.panneau_simulation.xtion_arret_demandee.connect(
+            self._arreter_xtion
+        )
+        self.panneau_simulation.xtion_capture_demandee.connect(
+            self._capturer_xtion
+        )
+        self.panneau_simulation.xtion_conversion_demandee.connect(
+            self._convertir_capture_xtion
+        )
+        self.panneau_simulation.fusion_l515_demandee.connect(
+            self._fusionner_vues_l515
+        )
+        self.panneau_simulation.apercu_l515_demandee.connect(
+            self._apercu_vues_l515
+        )
         self.panneau_simulation.selection_cadrage_demandee.connect(
             self._demarrer_cadrage
         )
@@ -229,6 +315,9 @@ class MainWindow(QMainWindow):
             maximum=np.asarray(donnees["maximum"]) * 1e-3,
             camera_position=np.asarray(donnees["camera_position"]) * 1e-3,
             camera_up=np.asarray(donnees["camera_up"]),
+            selected_triangles=np.asarray(
+                donnees["selected_triangles"], dtype=np.int64
+            ),
         )
         self.panneau_simulation.definir_cadrage(roi, message)
         self.statusBar().showMessage(message)
@@ -259,6 +348,210 @@ class MainWindow(QMainWindow):
         self.thread_simulation.erreur.connect(self._simulation_echouee)
         self.thread_simulation.start()
         self.statusBar().showMessage("Simulation caméra et recalage ICP en cours…")
+
+    def _lancer_recalage_fichier(self, parametres):
+        """Lance l'import et le recalage ICP d'un nuage caméra hors interface."""
+        try:
+            points, triangles = self.vue3d.donnees_maillage_simulation()
+        except ValueError as error:
+            QMessageBox.warning(self, "Modèle indisponible", str(error))
+            return
+
+        self._revision_recalage = self.vue3d.revision_modele
+        self.panneau_simulation.definir_en_cours(True)
+        self.thread_recalage = RegistrationThread(
+            points=points,
+            triangles=triangles,
+            chemin_scan=parametres["path"],
+            unite=parametres["unit"],
+            voxel_mm=parametres["voxel_mm"],
+            n_starts=parametres["n_starts"],
+            compute_backend=parametres["compute_backend"],
+        )
+        self.thread_recalage.progression.connect(
+            self.panneau_simulation.definir_progression
+        )
+        self.thread_recalage.termine.connect(self._recalage_fichier_termine)
+        self.thread_recalage.erreur.connect(self._recalage_fichier_echoue)
+        self.thread_recalage.start()
+        self.statusBar().showMessage("Import du scan et recalage ICP en cours…")
+
+    def _demarrer_xtion(self, mode_camera, dossier_runtime):
+        if self.thread_xtion is not None and self.thread_xtion.isRunning():
+            self.panneau_simulation.definir_camera_echec(
+                "La connexion précédente est encore active ou en fermeture. Réessayez dans un instant."
+            )
+            return
+        if mode_camera == "l515":
+            self.panneau_simulation.effacer_vues_l515()
+        self._erreur_xtion = None
+        self.thread_xtion = (
+            XtionCameraThread(dossier_runtime)
+            if mode_camera == "xtion"
+            else RealSenseL515CameraThread()
+        )
+        self.thread_xtion.apercu_disponible.connect(
+            self.panneau_simulation.afficher_apercu_xtion
+        )
+        self.thread_xtion.pret.connect(self._xtion_pret)
+        self.thread_xtion.statut.connect(self.panneau_simulation.etat_xtion.setText)
+        self.thread_xtion.capture_terminee.connect(
+            self.panneau_simulation.definir_capture_xtion
+        )
+        self.thread_xtion.erreur.connect(self._xtion_echec)
+        self.thread_xtion.finished.connect(self._xtion_terminee)
+        self.thread_xtion.start()
+
+    def _xtion_pret(self, message):
+        self.panneau_simulation.definir_camera_prete(True)
+        self.panneau_simulation.etat_xtion.setText(message)
+        self.statusBar().showMessage(message)
+
+    def _arreter_xtion(self):
+        if self.thread_xtion is None or not self.thread_xtion.isRunning():
+            self.panneau_simulation.definir_camera_prete(False)
+            return
+        self.panneau_simulation.definir_camera_arret()
+        self.thread_xtion.requestInterruption()
+
+    def _xtion_terminee(self):
+        message = self._erreur_xtion or "Caméra déconnectée."
+        self.panneau_simulation.definir_camera_prete(False)
+        if self.panneau_simulation.source.currentData() in {"xtion", "l515"}:
+            self.panneau_simulation.etat_xtion.setText(message)
+            self.statusBar().showMessage(message)
+        self._erreur_xtion = None
+
+    def _xtion_echec(self, message):
+        self._erreur_xtion = message
+        self.panneau_simulation.definir_camera_echec(message)
+        self.statusBar().showMessage("Échec de la caméra")
+        QMessageBox.critical(self, "Caméra indisponible", message)
+
+    def _capturer_xtion(self, nombre_images, roi):
+        if self.thread_xtion is None or not self.thread_xtion.isRunning():
+            self.panneau_simulation.definir_camera_echec(
+                "La caméra n'est pas connectée."
+            )
+            return
+        if self.panneau_simulation.source.currentData() == "l515":
+            capture_demandee = self.thread_xtion.demander_capture(
+                nombre_images, roi
+            )
+        else:
+            capture_demandee = self.thread_xtion.demander_capture(nombre_images)
+        if not capture_demandee:
+            self.panneau_simulation.etat_xtion.setText(
+                "Une capture est déjà en cours."
+            )
+            return
+        self.panneau_simulation.definir_capture_en_cours(True)
+
+    def _convertir_capture_xtion(self, profondeur, calibration, chemin):
+        self.panneau_simulation.definir_conversion_xtion(
+            True, "Extraction de l'objet et création du nuage PLY…"
+        )
+        self.thread_conversion_xtion = PointCloudConversionThread(
+            profondeur, calibration, chemin
+        )
+        self.thread_conversion_xtion.termine.connect(self._nuage_xtion_termine)
+        self.thread_conversion_xtion.erreur.connect(self._nuage_xtion_echec)
+        self.thread_conversion_xtion.start()
+
+    def _fusionner_vues_l515(self, captures, chemin):
+        if self.thread_fusion_l515 is not None and self.thread_fusion_l515.isRunning():
+            self.panneau_simulation.definir_conversion_xtion(
+                False, "Une fusion L515 est déjà en cours."
+            )
+            return
+        self.thread_fusion_l515 = L515FusionThread(captures, chemin)
+        self.thread_fusion_l515.progression.connect(
+            self.panneau_simulation.etat_xtion.setText
+        )
+        self.thread_fusion_l515.termine.connect(self._nuage_xtion_termine)
+        self.thread_fusion_l515.erreur.connect(self._nuage_xtion_echec)
+        self.thread_fusion_l515.start()
+
+    def _apercu_vues_l515(self, captures):
+        if self.thread_fusion_l515 is not None and self.thread_fusion_l515.isRunning():
+            self.panneau_simulation.definir_apercu_en_cours(
+                False, "Une fusion L515 est déjà en cours."
+            )
+            return
+        self.thread_fusion_l515 = L515FusionThread(captures)
+        self.thread_fusion_l515.progression.connect(
+            self.panneau_simulation.etat_xtion.setText
+        )
+        self.thread_fusion_l515.nuage_termine.connect(
+            self._afficher_apercu_nuage_l515
+        )
+        self.thread_fusion_l515.erreur.connect(
+            self._apercu_nuage_l515_echec
+        )
+        self.thread_fusion_l515.finished.connect(
+            self.panneau_simulation.terminer_apercu_l515
+        )
+        self.thread_fusion_l515.start()
+
+    def _afficher_apercu_nuage_l515(self, points):
+        try:
+            self._apercu_l515_dialog = PointCloudPreviewDialog(points, self)
+        except (ValueError, RuntimeError) as error:
+            self._apercu_nuage_l515_echec(str(error))
+            return
+        self._apercu_l515_dialog.show()
+        self.panneau_simulation.etat_xtion.setText(
+            f"Aperçu 3D prêt : {len(points)} points. "
+            "La fenêtre montre l'objet isolé, sans texture couleur."
+        )
+
+    def _apercu_nuage_l515_echec(self, message):
+        self.panneau_simulation.definir_apercu_en_cours(
+            False, f"Impossible de créer l'aperçu : {message}"
+        )
+        QMessageBox.critical(self, "Aperçu du nuage impossible", message)
+
+    def _nuage_xtion_termine(self, chemin):
+        self.panneau_simulation.definir_conversion_xtion(False)
+        self.panneau_simulation.charger_scan_xtion(chemin)
+        self.statusBar().showMessage(f"Nuage caméra enregistré : {chemin}")
+
+    def _nuage_xtion_echec(self, message):
+        self.panneau_simulation.definir_conversion_xtion(False, message)
+        self.statusBar().showMessage("Échec de l'extraction du nuage caméra")
+        QMessageBox.critical(self, "Conversion impossible", message)
+
+    def _recalage_fichier_termine(self, resultat):
+        self.panneau_simulation.definir_en_cours(False)
+        if self._revision_recalage != self.vue3d.revision_modele:
+            self.panneau_simulation.definir_modele_disponible(
+                self.vue3d.zone is not None
+            )
+            self.panneau_simulation.definir_echec(
+                "Le modèle a changé pendant le calcul. Relancez le recalage sur le modèle actuel."
+            )
+            self.statusBar().showMessage("Résultat ignoré : le modèle a changé")
+            return
+        try:
+            self.panneau_comparaison.afficher_resultat(resultat)
+        except (ValueError, RuntimeError) as error:
+            self.panneau_simulation.definir_echec(str(error))
+            QMessageBox.critical(self, "Affichage impossible", str(error))
+            return
+        self.onglets_principaux.setCurrentWidget(self.panneau_comparaison)
+        self.action_crayon.setChecked(False)
+        self.action_gomme.setChecked(False)
+        self.panneau_simulation.afficher_resultat(resultat)
+        self.statusBar().showMessage(
+            f"Recalage terminé : fitness {resultat['fitness']:.1%}, "
+            f"RMSE {resultat['rmse_mm']:.2f} mm"
+        )
+
+    def _recalage_fichier_echoue(self, message):
+        self.panneau_simulation.definir_en_cours(False)
+        self.panneau_simulation.definir_echec(message)
+        self.statusBar().showMessage("Échec du recalage du scan")
+        QMessageBox.critical(self, "Recalage impossible", message)
 
     def _simulation_terminee(self, resultat):
         self.panneau_simulation.definir_en_cours(False)
@@ -395,3 +688,22 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Chargement impossible", str(e))
             return
         self.statusBar().showMessage(f"Zone chargée ({n} triangles) : {chemin}")
+
+    def closeEvent(self, event):
+        if self.thread_xtion is not None and self.thread_xtion.isRunning():
+            event.ignore()
+            if not self._fermeture_apres_xtion:
+                self._fermeture_apres_xtion = True
+                self.thread_xtion.requestInterruption()
+                self.thread_xtion.finished.connect(self.close)
+            return
+        if (
+            self.thread_fusion_l515 is not None
+            and self.thread_fusion_l515.isRunning()
+        ):
+            event.ignore()
+            if not self._fermeture_apres_fusion:
+                self._fermeture_apres_fusion = True
+                self.thread_fusion_l515.finished.connect(self.close)
+            return
+        super().closeEvent(event)

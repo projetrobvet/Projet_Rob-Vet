@@ -55,7 +55,7 @@ class Viewer3D(QWidget):
 
     def charger_stl(self, chemin):
         """Charge un modèle (.vtp ou .stl) et prépare le marquage."""
-        maillage = pv.read(chemin)
+        maillage = pv.read(chemin).triangulate(inplace=False)
         self.chemin_modele = chemin
         self._revision_modele += 1
         self._acteurs_scan_simule = []
@@ -86,7 +86,7 @@ class Viewer3D(QWidget):
         )
         # index spatial pour trouver très vite le point sous la souris
         self.localisateur = vtkStaticCellLocator()
-        self.localisateur.SetDataSet(self.acteur.mapper.dataset)
+        self.localisateur.SetDataSet(self.zone.maillage)
         self.localisateur.BuildLocator()
 
         self.plotter.enable_anti_aliasing("fxaa")
@@ -126,20 +126,50 @@ class Viewer3D(QWidget):
         if bounds.width() < 12 or bounds.height() < 12:
             raise ValueError("Rectangle trop petit : encadrez une zone plus grande.")
 
+        camera = self.plotter.camera
+        camera_position = np.asarray(camera.GetPosition(), dtype=float)
+        focal_point = np.asarray(camera.GetFocalPoint(), dtype=float)
+        view_distance = np.linalg.norm(focal_point - camera_position)
+        if view_distance < 1e-8:
+            raise ValueError("La vue caméra est invalide. Recentrez le modèle et réessayez.")
+        viewport_height = self.plotter.renderer.GetSize()[1]
+        view_angle = np.radians(camera.GetViewAngle())
+        pixels_per_mm = viewport_height / (
+            2 * view_distance * np.tan(view_angle / 2)
+        )
+        padding_px = int(np.ceil(self._marge_cadrage_mm * pixels_per_mm))
+        ratio = self.plotter.devicePixelRatioF()
+        padding_logical = int(np.ceil(padding_px / ratio))
+        sampling_bounds = bounds.adjusted(
+            -padding_logical,
+            -padding_logical,
+            padding_logical,
+            padding_logical,
+        ).intersected(self.plotter.rect())
+
+        sample_rows = min(101, max(12, int(np.ceil(sampling_bounds.height() / 2)) + 1))
+        sample_columns = min(
+            101, max(12, int(np.ceil(sampling_bounds.width() / 2)) + 1)
+        )
         samples = []
-        for row in np.linspace(bounds.top(), bounds.bottom(), 31):
-            for column in np.linspace(bounds.left(), bounds.right(), 31):
-                point = self._point_sous_mousses(QPoint(int(column), int(row)))
-                if point is not None:
-                    samples.append(point)
+        for row in np.linspace(
+            sampling_bounds.top(), sampling_bounds.bottom(), sample_rows
+        ):
+            for column in np.linspace(
+                sampling_bounds.left(), sampling_bounds.right(), sample_columns
+            ):
+                hit = self._surface_sous_position(
+                    QPoint(int(column), int(row))
+                )
+                if hit is not None:
+                    samples.append(hit)
         if len(samples) < 12:
             raise ValueError(
                 "Pas assez de surface visible dans le rectangle. "
                 "Tournez le modèle vers la caméra, puis réessayez."
             )
+        indices = np.unique([cell_id for _, cell_id in samples])
 
-        camera = self.plotter.camera
-        camera_position = np.asarray(camera.GetPosition(), dtype=float)
         forward = np.asarray(camera.GetFocalPoint(), dtype=float) - camera_position
         forward_length = np.linalg.norm(forward)
         if forward_length < 1e-8:
@@ -154,17 +184,12 @@ class Viewer3D(QWidget):
         up = np.cross(right, forward)
         basis = np.column_stack((right, up, forward))
 
-        points = np.asarray(samples, dtype=float)
+        surface = self.zone.maillage.extract_cells(indices).extract_surface()
+        points = np.asarray(surface.points, dtype=float)
         origin = points.mean(axis=0)
         local_points = (points - origin) @ basis
-        padding = np.array([self._marge_cadrage_mm, self._marge_cadrage_mm, 0.0])
-        minimum = local_points.min(axis=0) - padding
-        maximum = local_points.max(axis=0) + padding
-
-        local_centers = (self.zone.centres - origin) @ basis
-        indices = np.flatnonzero(np.all(
-            (local_centers >= minimum) & (local_centers <= maximum), axis=1
-        ))
+        minimum = local_points.min(axis=0)
+        maximum = local_points.max(axis=0)
         if len(indices) < 10:
             raise ValueError(
                 f"Le rectangle ne couvre que {len(indices)} triangles. "
@@ -172,7 +197,6 @@ class Viewer3D(QWidget):
             )
         self.effacer_zone_camera()
 
-        surface = self.zone.maillage.extract_cells(indices).extract_surface()
         self._acteur_zone_camera = self.plotter.add_mesh(
             surface,
             color="#2aa876",
@@ -199,6 +223,7 @@ class Viewer3D(QWidget):
             "maximum": maximum,
             "camera_position": camera_position,
             "camera_up": up,
+            "selected_triangles": indices,
             "n_triangles": len(indices),
         }
         self.plotter.render()
@@ -212,34 +237,6 @@ class Viewer3D(QWidget):
         self._acteur_contour_zone_camera = None
         self.zone_camera = None
         self.plotter.render()
-
-    def _point_sous_mousses(self, position):
-        """Point 3D visible sous une coordonnée souris donnée."""
-        ratio = self.plotter.devicePixelRatioF()
-        x = position.x() * ratio
-        y = (self.plotter.height() - position.y()) * ratio
-        rendu = self.plotter.renderer
-        rendu.SetDisplayPoint(x, y, 0.0)
-        rendu.DisplayToWorld()
-        start = np.asarray(rendu.GetWorldPoint())
-        rendu.SetDisplayPoint(x, y, 1.0)
-        rendu.DisplayToWorld()
-        end = np.asarray(rendu.GetWorldPoint())
-        start = start[:3] / start[3]
-        end = end[:3] / end[3]
-
-        points = vtkPoints()
-        cell_ids = vtkIdList()
-        if not self.localisateur.IntersectWithLine(
-            start.tolist(), end.tolist(), 0.0, points, cell_ids
-        ):
-            return None
-        intersections = vtk_to_numpy(points.GetData())
-        if not len(intersections):
-            return None
-        return intersections[np.argmin(
-            np.linalg.norm(intersections - start, axis=1)
-        )]
 
     def keyPressEvent(self, event):
         if self._selection_cadrage_active and event.key() == Qt.Key.Key_Escape:
@@ -429,6 +426,11 @@ class Viewer3D(QWidget):
 
     def _point_sous_souris(self, position):
         """Point 3D (mm) de la surface sous la souris, ou None si on vise le vide."""
+        hit = self._surface_sous_position(position)
+        return None if hit is None else hit[0]
+
+    def _surface_sous_position(self, position):
+        """Point visible et indice du triangle sous une coordonnée écran."""
         if self.localisateur is None:
             return None
         ratio = self.plotter.devicePixelRatioF()
@@ -450,10 +452,10 @@ class Viewer3D(QWidget):
         if not self.localisateur.IntersectWithLine(debut.tolist(), fin.tolist(), 0.0, points, ids):
             return None
         coords = vtk_to_numpy(points.GetData())
-        if len(coords) == 0:
+        if len(coords) == 0 or ids.GetNumberOfIds() != len(coords):
             return None
-        # le plus proche de la caméra = la face visible
-        return coords[np.argmin(np.linalg.norm(coords - debut, axis=1))]
+        index = np.argmin(np.linalg.norm(coords - debut, axis=1))
+        return coords[index], ids.GetId(int(index))
 
     def _peindre(self, position):
         point = self._point_sous_souris(position)

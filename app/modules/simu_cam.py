@@ -1,5 +1,6 @@
 """Simulation d'une caméra de profondeur virtuelle à partir d'un maillage Open3D."""
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 
@@ -28,6 +29,7 @@ class CameraConfig:
     trials: int = 1
     multistart_count: int = 150
     seed: int = 0
+    compute_backend: str = "cpu"
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class CameraROI:
     maximum: np.ndarray
     camera_position: np.ndarray
     camera_up: np.ndarray
+    selected_triangles: Optional[np.ndarray] = None
 
 
 def _require_open3d():
@@ -75,6 +78,8 @@ def valider_configuration(config: CameraConfig):
         raise ValueError("La proportion de points aberrants doit être dans [0, 1).")
     if config.trials < 1 or config.multistart_count < 1:
         raise ValueError("Le nombre d'essais et de départs ICP doit être supérieur à zéro.")
+    if config.compute_backend not in ("cpu", "gpu"):
+        raise ValueError("Le calcul doit utiliser le processeur (cpu) ou le GPU (gpu).")
 
 
 def random_rotation(rng, max_degrees):

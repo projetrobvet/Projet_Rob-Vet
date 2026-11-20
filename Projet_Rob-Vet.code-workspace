@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../../../Desktop/test_ICP/.venv"
+		},
+		{
+			"path": "../../../Desktop/test_ICP/__pycache__"
+		}
+	],
+	"settings": {}
+}
