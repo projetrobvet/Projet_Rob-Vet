@@ -85,10 +85,45 @@ dans PowerShell administrateur, puis `usbipd attach --wsl --busid <BUSID>` dans
 PowerShell normal. Vérifiez ensuite dans WSL `lsusb -d 8086:0b64`, puis
 `rs-enumerate-devices`. Si `lsusb` voit la caméra mais pas librealsense, vérifiez
 `lsusb -t` pour documenter la liaison vue par WSL; cette vitesse seule ne permet pas
-de conclure que le port ou le câble physique est en cause. Le SDK Linux doit être
-installé dans WSL; son guide précise toutefois que librealsense n'est pas officiellement
-pris en charge en machine virtuelle. Pour un usage plus fiable, privilégiez
-l'application Windows avec le SDK RealSense Windows.
+de conclure que le port ou le câble physique est en cause. Dans ce projet, si
+`lsusb` voit la L515 mais pas `rs-enumerate-devices`, le mode caméra en direct de
+l'application WSL ne peut pas l'utiliser. Le SDK Linux doit être installé dans WSL;
+librealsense n'est toutefois pas officiellement pris en charge en machine virtuelle.
+
+Pour garder l'application sous Linux/WSL, capturez les profondeurs avec le petit
+outil Windows (aucun Viewer requis), puis chargez les fichiers calibrés dans l'application
+WSL. Après avoir créé l'environnement Windows ci-dessous et détaché la caméra de WSL,
+exécutez dans PowerShell, depuis le dépôt. Important : sur la machine testée, le
+`realsense2.dll` du SDK Windows annonçait l'API 2.50 (`25000`), alors que le binding
+Python du projet est `pyrealsense2 2.59.2.11152`. `rs-enumerate-devices.exe` voyait
+la caméra, mais ce binding Python ne la détectait pas. Mettez donc à jour le SDK
+Windows vers la version 2.59.2 correspondante avant de lancer la capture; la seule
+détection par `rs-enumerate-devices.exe` ne suffit pas à valider le binding Python.
+Le [SDK librealsense 2.59.2](https://github.com/realsenseai/librealsense/releases/tag/v2.59.2)
+est publié par RealSense.
+
+```powershell
+$py = "$env:USERPROFILE\venvs\Projet-Rob-Vet-Windows\Scripts\python.exe"
+$env:PATH = "C:\Program Files (x86)\Intel RealSense SDK 2.0\bin\x64;$env:PATH"
+& $py -c 'import pyrealsense2 as rs; print([(d.get_info(rs.camera_info.name), d.get_info(rs.camera_info.serial_number)) for d in rs.context().query_devices()])'
+```
+
+Cette commande doit afficher la L515. Si la liste est vide, arrêtez-vous là :
+le script de capture ne peut pas fonctionner tant que le binding Python ne voit
+pas la caméra. Une fois la L515 détectée, lancez :
+
+```powershell
+& $py .\capture_l515_windows.py --output .\captures_l515 --images 5
+```
+
+Appuyez sur Entrée pour chaque angle, caméra immobile; déplacez-la entre les prises
+et tapez `q` pour terminer. Chaque fichier NPZ contient une profondeur médiane et
+ses intrinsèques. Dans Ubuntu/WSL, lancez `python main.py`, sélectionnez « Intel
+RealSense L515 en direct » sans appuyer sur « Connecter », cliquez sur « Charger des
+captures L515 (.npz)… », puis choisissez les fichiers créés dans `captures_l515`.
+Sélectionnez éventuellement la ROI sur l'aperçu profondeur, ouvrez « Aperçu 3D du
+nuage capturé », puis enregistrez le PLY. Le nuage issu de ces captures est
+monochrome; les captures ne contiennent pas la texture couleur.
 
 Pour lancer l'application nativement sous Windows avec la L515, utilisez
 PowerShell (et non le terminal Ubuntu/WSL). Détachez d'abord la caméra de WSL avec
@@ -114,7 +149,8 @@ réattachez la caméra avec `usbipd attach --wsl --busid 2-6` en remplaçant le 
 si nécessaire.
 
 Le mode d'import accepte aussi les nuages PLY/PCD exportés par un autre outil.
-Les images brutes RGB/profondeur ne sont pas des nuages 3D. Le script autonome
+Les images de profondeur doivent être accompagnées de leurs intrinsèques pour être
+projetées correctement en 3D. Le script autonome
 `simulation caméra+ICP` fourni utilise `pyrealsense2` pour une RealSense D405;
 son profil de capture est configuré pour la D405; utilisez le mode intégré pour
 la Xtion ou la L515.

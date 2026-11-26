@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault("MESA_D3D12_DEFAULT_ADAPTER_NAME", "NVIDIA")
 import numpy as np
 
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QRubberBand
@@ -24,6 +26,7 @@ class Viewer3D(QWidget):
         """Vue 3D avec marquage de surface par glisser."""
         super().__init__()
         self.plotter = QtInteractor(self)
+        print(self.plotter.render_window.ReportCapabilities())
         layout = QVBoxLayout()
         layout.addWidget(self.plotter)
         self.setLayout(layout)

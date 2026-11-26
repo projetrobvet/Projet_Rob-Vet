@@ -19,7 +19,6 @@ from app.workers import (
     RegistrationThread,
     SimulationThread,
     RealSenseL515CameraThread,
-    XtionCameraThread,
 )
 from app.panels.marking_panel import MarkingPanel
 from app.panels.simulation_panel import SimulationPanel
@@ -386,9 +385,7 @@ class MainWindow(QMainWindow):
             self.panneau_simulation.effacer_vues_l515()
         self._erreur_xtion = None
         self.thread_xtion = (
-            XtionCameraThread(dossier_runtime)
-            if mode_camera == "xtion"
-            else RealSenseL515CameraThread()
+            RealSenseL515CameraThread()
         )
         self.thread_xtion.apercu_disponible.connect(
             self.panneau_simulation.afficher_apercu_xtion

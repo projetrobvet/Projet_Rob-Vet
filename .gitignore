@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 *.pyc
 data/
+captures_l515/
 
 # C extensions
 *.so

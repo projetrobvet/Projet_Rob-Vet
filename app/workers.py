@@ -8,14 +8,6 @@ from PySide6.QtCore import QThread, Signal
 
 from app.modules.pipeline import generer_modele
 from app.modules.icp import maillage_open3d, recaler_scan_fichier, simuler_et_recaler
-from app.modules.xtion_camera import (
-    decouper_roi_profondeur,
-    mediane_profondeur,
-    nom_bibliotheque_openni,
-    profondeur_vers_points,
-    repertoires_runtime_openni,
-    sauvegarder_nuage,
-)
 from app.modules.segmentation_nuage import isoler_objet
 from app.modules.scan_multivue import fusionner_vues
 

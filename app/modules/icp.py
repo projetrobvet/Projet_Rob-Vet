@@ -47,6 +47,51 @@ def _require_torch_cuda():
     return torch
 
 
+
+def _gpu_voxel_and_normals(torch, points_np, voxel_size, k=30, orient_towards_origin=False):
+    """Sous-échantillonnage voxel et estimation des normales par PCA sur GPU CUDA."""
+    device = torch.device("cuda")
+    pts = torch.as_tensor(points_np, dtype=torch.float32, device=device)
+
+    voxel_coords = torch.floor(pts / voxel_size).to(torch.int64)
+    _, inverse_indices = torch.unique(voxel_coords, dim=0, return_inverse=True)
+    n_voxels = int(inverse_indices.max().item()) + 1
+
+    down_pts = torch.zeros((n_voxels, 3), dtype=torch.float32, device=device)
+    counts = torch.zeros((n_voxels, 1), dtype=torch.float32, device=device)
+    down_pts.index_add_(0, inverse_indices, pts)
+    counts.index_add_(0, inverse_indices, torch.ones((len(pts), 1), dtype=torch.float32, device=device))
+    down_pts = down_pts / counts.clamp_min(1.0)
+
+    k_eff = min(k, len(down_pts))
+    dists = torch.cdist(down_pts, down_pts)
+    _, knn_idx = torch.topk(dists, k=k_eff, largest=False, dim=1)
+    neighbors = down_pts[knn_idx]
+    centered = neighbors - neighbors.mean(dim=1, keepdim=True)
+    cov = centered.transpose(1, 2) @ centered
+    _, eigvecs = torch.linalg.eigh(cov)
+    normals = eigvecs[:, :, 0]
+
+    if orient_towards_origin:
+        flip = (normals * (-down_pts)).sum(dim=1, keepdim=True) < 0
+        normals = torch.where(flip, -normals, normals)
+
+    return down_pts, normals
+
+
+def _gpu_surface_distances_mm(torch, query_points_m, mesh, transform_model_to_scan, n_samples=120000):
+    """Calcule la distance point-à-surface en mm sur GPU (remplace RaycastingScene CPU)."""
+    device = torch.device("cuda")
+    sampled_surf = mesh.sample_points_uniformly(number_of_points=n_samples)
+    surf_pts = torch.as_tensor(np.asarray(sampled_surf.points), dtype=torch.float32, device=device)
+    T = torch.as_tensor(transform_model_to_scan, dtype=torch.float32, device=device)
+    surf_pts = surf_pts @ T[:3, :3].T + T[:3, 3]
+
+    q_pts = torch.as_tensor(query_points_m, dtype=torch.float32, device=device)
+    dists_m, _ = _gpu_nearest(torch, q_pts, surf_pts, batch_size=4096)
+    return (dists_m * 1e3).cpu().numpy()
+
+
 def maillage_open3d(points, triangles):
     """Construit un maillage Open3D en mètres à partir de sommets en millimètres."""
     o3d = _require_open3d()
@@ -270,35 +315,17 @@ def _gpu_icp(
 
 
 def _gpu_multistart(scan, model, voxel, n_starts, seed, progression=None):
-    o3d = _require_open3d()
     torch = _require_torch_cuda()
-    device = torch.device("cuda")
     coarse_voxel = voxel * 1.5
-
-    def prepare(point_cloud):
-        downsampled = point_cloud.voxel_down_sample(coarse_voxel)
-        downsampled.estimate_normals(
-            o3d.geometry.KDTreeSearchParamHybrid(radius=coarse_voxel * 3, max_nn=30)
-        )
-        return downsampled
-
-    sampled_scan, sampled_model = prepare(scan), prepare(model)
-    if len(sampled_scan.points) < 30 or len(sampled_model.points) < 30:
+    source, _ = _gpu_voxel_and_normals(torch, np.asarray(scan.points), coarse_voxel)
+    target, target_normals = _gpu_voxel_and_normals(torch, np.asarray(model.points), coarse_voxel)
+    if len(source) < 30 or len(target) < 30:
         raise ValueError(
             "La taille des voxels est trop élevée pour ce modèle ou ce scan. "
             "Réduisez la taille des voxels dans les réglages ICP."
         )
-    source = torch.as_tensor(
-        np.asarray(sampled_scan.points), dtype=torch.float32, device=device
-    )
-    target = torch.as_tensor(
-        np.asarray(sampled_model.points), dtype=torch.float32, device=device
-    )
-    target_normals = torch.as_tensor(
-        np.asarray(sampled_model.normals), dtype=torch.float32, device=device
-    )
-    scan_center = np.asarray(sampled_scan.points).mean(axis=0)
-    model_center = np.asarray(sampled_model.points).mean(axis=0)
+    scan_center = source.mean(dim=0).cpu().numpy()
+    model_center = target.mean(dim=0).cpu().numpy()
     rng = np.random.default_rng(seed)
     candidates = []
     for index in range(n_starts):
@@ -324,27 +351,11 @@ def _gpu_multistart(scan, model, voxel, n_starts, seed, progression=None):
 
 
 def _gpu_refine(scan, model, voxel, initial_transform):
-    o3d = _require_open3d()
     torch = _require_torch_cuda()
     device = torch.device("cuda")
     fine_voxel = voxel / 2
-    sampled_scan = scan.voxel_down_sample(fine_voxel)
-    sampled_scan.estimate_normals(
-        o3d.geometry.KDTreeSearchParamHybrid(radius=fine_voxel * 4, max_nn=30)
-    )
-    sampled_model = model.voxel_down_sample(fine_voxel)
-    sampled_model.estimate_normals(
-        o3d.geometry.KDTreeSearchParamHybrid(radius=fine_voxel * 4, max_nn=30)
-    )
-    source = torch.as_tensor(
-        np.asarray(sampled_scan.points), dtype=torch.float32, device=device
-    )
-    target = torch.as_tensor(
-        np.asarray(sampled_model.points), dtype=torch.float32, device=device
-    )
-    target_normals = torch.as_tensor(
-        np.asarray(sampled_model.normals), dtype=torch.float32, device=device
-    )
+    source, _ = _gpu_voxel_and_normals(torch, np.asarray(scan.points), fine_voxel)
+    target, target_normals = _gpu_voxel_and_normals(torch, np.asarray(model.points), fine_voxel)
     transform = initial_transform
     for threshold, iterations in (
         (voxel * 3, 50),
@@ -406,7 +417,7 @@ def register(
     n_starts=30,
     seed=0,
     progression=None,
-    compute_backend="cpu",
+    compute_backend="gpu",
 ):
     """Aligne le scan caméra sur le modèle et retourne la pose modèle-vers-caméra."""
     o3d = _require_open3d()
@@ -440,7 +451,7 @@ def recaler_scan_fichier(
     unite,
     voxel_mm,
     n_starts,
-    compute_backend="cpu",
+    compute_backend="gpu",
     progression=None,
 ):
     """Recale un nuage PLY/PCD sur le maillage, dont les coordonnées sont en mm."""
@@ -491,15 +502,14 @@ def recaler_scan_fichier(
     aligned_scan = o3d.geometry.PointCloud(scan)
     aligned_scan.transform(np.linalg.inv(model_to_scan))
 
-    transformed_mesh = o3d.geometry.TriangleMesh(mesh)
-    transformed_mesh.transform(model_to_scan)
-    scene = o3d.t.geometry.RaycastingScene()
-    scene.add_triangles(
-        o3d.t.geometry.TriangleMesh.from_legacy(transformed_mesh)
-    )
-    distances_mm = scene.compute_distance(
-        o3d.core.Tensor(points.astype(np.float32))
-    ).numpy() * 1e3
+    if compute_backend == "gpu":
+        distances_mm = _gpu_surface_distances_mm(_require_torch_cuda(), points, mesh, model_to_scan)
+    else:
+        transformed_mesh = o3d.geometry.TriangleMesh(mesh)
+        transformed_mesh.transform(model_to_scan)
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(transformed_mesh))
+        distances_mm = scene.compute_distance(o3d.core.Tensor(points.astype(np.float32))).numpy() * 1e3
     matched = distances_mm <= metrics["match_threshold_mm"]
 
     if progression:
@@ -665,13 +675,18 @@ def simuler_et_recaler(mesh, config: CameraConfig, roi=None, progression=None):
         aligned_scan = o3d.geometry.PointCloud(scan)
         aligned_scan.transform(np.linalg.inv(estimated))
 
-        transformed_mesh = o3d.geometry.TriangleMesh(roi_mesh)
-        transformed_mesh.transform(estimated)
-        scene = o3d.t.geometry.RaycastingScene()
-        scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(transformed_mesh))
-        surface_distances = scene.compute_distance(
-            o3d.core.Tensor(np.asarray(scan.points, dtype=np.float32))
-        ).numpy() * 1e3
+        if config.compute_backend == "gpu":
+            surface_distances = _gpu_surface_distances_mm(
+                _require_torch_cuda(), np.asarray(scan.points), roi_mesh, estimated
+            )
+        else:
+            transformed_mesh = o3d.geometry.TriangleMesh(roi_mesh)
+            transformed_mesh.transform(estimated)
+            scene = o3d.t.geometry.RaycastingScene()
+            scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(transformed_mesh))
+            surface_distances = scene.compute_distance(
+                o3d.core.Tensor(np.asarray(scan.points, dtype=np.float32))
+            ).numpy() * 1e3
         matched = surface_distances <= config.surface_tolerance_mm
         camera_to_model = np.linalg.inv(ground_truth)
         camera_points_in_model = (
