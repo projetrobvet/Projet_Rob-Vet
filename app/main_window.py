@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 
 from PySide6.QtWidgets import QMainWindow, QLabel, QDockWidget, QFileDialog, QWidget, QVBoxLayout, QMessageBox, QToolBar
 from PySide6.QtCore import Qt, QSize
@@ -8,7 +9,8 @@ from app.panels.import_panel import ImportPanel
 from app.viewer3d import Viewer3D
 from app.panels.view_panel import ViewPanel
 from app.modules.dicom_loader import decrire_series
-from app.workers import GenerationThread
+from app.workers import GenerationThread, ScanRobotThread, LocalisationThread, ApprocheThread
+from app.panels.robot_panel import RobotPanel
 from app.panels.import_panel import ImportPanel
 from app.panels.view_panel import ViewPanel
 from app.panels.marking_panel import MarkingPanel
@@ -21,6 +23,8 @@ class MainWindow(QMainWindow):
         self.resize(1400, 850)
         self.dossier_dicom = None
         self.thread_generation = None
+        self.thread_robot = None
+        self.localisation = None
         self._creer_menu()
         self._creer_zone_centrale()
         self._creer_barre_outils()
@@ -98,6 +102,20 @@ class MainWindow(QMainWindow):
         self.vue3d.zone_modifiee.connect(pm.afficher_aire)
         self.vue3d.modele_charge.connect(pm.preparer)
 
+        # ----- Dock Localisation robot -----
+        self.docks_robot = QDockWidget("Localisation robot", self)
+        self.panneau_robot = RobotPanel()
+        self.docks_robot.setWidget(self.panneau_robot)
+        self.docks_robot.setMinimumWidth(260)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.docks_robot)
+
+        pr = self.panneau_robot
+        pr.scan_demande.connect(self._lancer_scan)
+        pr.localisation_demandee.connect(self._lancer_localisation)
+        pr.approche_demandee.connect(self._lancer_approche)
+        pr.arret_demande.connect(self._arreter_robot)
+        self.vue3d.modele_charge.connect(pr.preparer)
+
         # ----- Dock Sécurité (provisoire) -----
         self.docks_securite = QDockWidget("Sécurité", self)
         self.docks_securite.setWidget(QLabel("Contenu temporaire"))
@@ -112,6 +130,7 @@ class MainWindow(QMainWindow):
         # ----- Menu Affichage -----
         self.menu_affichage.addAction(self.docks_outils.toggleViewAction())
         self.menu_affichage.addAction(self.docks_marquage.toggleViewAction())
+        self.menu_affichage.addAction(self.docks_robot.toggleViewAction())
         self.menu_affichage.addAction(self.docks_securite.toggleViewAction())
         self.menu_affichage.addAction(self.docks_journal.toggleViewAction())
 
@@ -279,3 +298,77 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Chargement impossible", str(e))
             return
         self.statusBar().showMessage(f"Zone chargée ({n} triangles) : {chemin}")
+
+    # ----- Localisation robot -----
+    def _zone_courante(self):
+        """Exporte la zone marquée et retourne son chemin (None s'il n'y en a pas)."""
+        zone = self.vue3d.zone
+        if zone is None or not zone.masque.any():
+            self.statusBar().showMessage("Marquez d'abord une zone")
+            return None
+        chemin = os.path.abspath(os.path.join("data", "sorties", "zone_courante.vtp"))
+        os.makedirs(os.path.dirname(chemin), exist_ok=True)
+        self.vue3d.exporter_zone(chemin)
+        return chemin
+
+    def _confirmer_mouvement(self, texte):
+        reponse = QMessageBox.question(
+            self, "Mouvement du robot",
+            texte + "\n\nZone dégagée et arrêt d'urgence à portée de main ?"
+        )
+        return reponse == QMessageBox.StandardButton.Yes
+
+    def _demarrer_robot(self, thread):
+        self.thread_robot = thread
+        self.panneau_robot.definir_en_cours(True)
+        thread.progression.connect(self.panneau_robot.definir_progression)
+        thread.erreur.connect(self._robot_echec)
+        thread.start()
+
+    def _robot_echec(self, message):
+        self.panneau_robot.definir_en_cours(False)
+        self.panneau_robot.definir_progression(0, "Échec")
+        QMessageBox.critical(self, "Localisation robot", message)
+
+    def _arreter_robot(self):
+        if self.thread_robot is not None and self.thread_robot.isRunning():
+            self.thread_robot.arreter()
+
+    def _lancer_scan(self, p):
+        if not self._confirmer_mouvement("Le robot va balayer autour du point visé."):
+            return
+        dossier = os.path.abspath(os.path.join(
+            "data", "scans_robot", datetime.now().strftime("%Y-%m-%d_%H%M%S")))
+        thread = ScanRobotThread(dossier_sortie=dossier, **p)
+        thread.termine.connect(self._scan_termine)
+        self._demarrer_robot(thread)
+
+    def _scan_termine(self, dossier):
+        self.panneau_robot.definir_en_cours(False)
+        self.panneau_robot.definir_scan(dossier)
+        self.statusBar().showMessage(f"Scan enregistré : {dossier}")
+
+    def _lancer_localisation(self, p):
+        if not self.vue3d.chemin_modele:
+            self.statusBar().showMessage("Chargez d'abord le modèle 3D")
+            return
+        thread = LocalisationThread(chemin_modele=self.vue3d.chemin_modele, **p)
+        thread.termine.connect(self._localisation_terminee)
+        self._demarrer_robot(thread)
+
+    def _localisation_terminee(self, resultat):
+        self.localisation = resultat
+        self.panneau_robot.definir_en_cours(False)
+        # seuils provisoires, à régler avec des essais sur un montage reproductible
+        acceptable = resultat["fitness"] >= 0.5 and resultat["rmse_mm"] <= 3.0
+        self.panneau_robot.afficher_localisation(resultat, acceptable)
+
+    def _lancer_approche(self, p):
+        zone = self._zone_courante()
+        if zone is None or self.localisation is None:
+            return
+        if not self._confirmer_mouvement("Le robot va s'approcher de la zone marquée."):
+            return
+        thread = ApprocheThread(chemin_zone=zone, localisation=self.localisation, **p)
+        thread.termine.connect(lambda _: self.panneau_robot.definir_en_cours(False))
+        self._demarrer_robot(thread)
