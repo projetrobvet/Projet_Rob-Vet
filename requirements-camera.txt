@@ -1,2 +1,0 @@
-# Python bindings only; install the OpenNI2 runtime and Xtion device driver separately.
-openni==2.3.0

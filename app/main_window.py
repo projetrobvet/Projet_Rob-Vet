@@ -15,7 +15,6 @@ from app.modules.dicom_loader import decrire_series
 from app.workers import (
     GenerationThread,
     L515FusionThread,
-    PointCloudConversionThread,
     RegistrationThread,
     SimulationThread,
     RealSenseL515CameraThread,
@@ -37,14 +36,13 @@ class MainWindow(QMainWindow):
         self.thread_generation = None
         self.thread_simulation = None
         self.thread_recalage = None
-        self.thread_xtion = None
-        self.thread_conversion_xtion = None
+        self.thread_l515 = None
         self.thread_fusion_l515 = None
         self._apercu_l515_dialog = None
         self._revision_simulation = None
         self._revision_recalage = None
-        self._erreur_xtion = None
-        self._fermeture_apres_xtion = False
+        self._erreur_l515 = None
+        self._fermeture_apres_l515 = False
         self._fermeture_apres_fusion = False
         self._creer_menu()
         self._creer_zone_centrale()
@@ -160,15 +158,14 @@ class MainWindow(QMainWindow):
         self.panneau_simulation.scan_import_demandee.connect(
             self._lancer_recalage_fichier
         )
-        self.panneau_simulation.xtion_demarrage_demandee.connect(self._demarrer_xtion)
-        self.panneau_simulation.xtion_arret_demandee.connect(
-            self._arreter_xtion
+        self.panneau_simulation.l515_demarrage_demandee.connect(
+            self._demarrer_l515
         )
-        self.panneau_simulation.xtion_capture_demandee.connect(
-            self._capturer_xtion
+        self.panneau_simulation.l515_arret_demandee.connect(
+            self._arreter_l515
         )
-        self.panneau_simulation.xtion_conversion_demandee.connect(
-            self._convertir_capture_xtion
+        self.panneau_simulation.l515_capture_demandee.connect(
+            self._capturer_l515
         )
         self.panneau_simulation.fusion_l515_demandee.connect(
             self._fusionner_vues_l515
@@ -375,98 +372,79 @@ class MainWindow(QMainWindow):
         self.thread_recalage.start()
         self.statusBar().showMessage("Import du scan et recalage ICP en cours…")
 
-    def _demarrer_xtion(self, mode_camera, dossier_runtime):
-        if self.thread_xtion is not None and self.thread_xtion.isRunning():
+    def _demarrer_l515(self):
+        if self.thread_l515 is not None and self.thread_l515.isRunning():
             self.panneau_simulation.definir_camera_echec(
                 "La connexion précédente est encore active ou en fermeture. Réessayez dans un instant."
             )
             return
-        if mode_camera == "l515":
-            self.panneau_simulation.effacer_vues_l515()
-        self._erreur_xtion = None
-        self.thread_xtion = (
-            RealSenseL515CameraThread()
+        self.panneau_simulation.effacer_vues_l515()
+        self._erreur_l515 = None
+        self.thread_l515 = RealSenseL515CameraThread()
+        self.thread_l515.apercu_disponible.connect(
+            self.panneau_simulation.afficher_apercu_camera
         )
-        self.thread_xtion.apercu_disponible.connect(
-            self.panneau_simulation.afficher_apercu_xtion
+        self.thread_l515.pret.connect(self._l515_pret)
+        self.thread_l515.statut.connect(self.panneau_simulation.etat_camera.setText)
+        self.thread_l515.capture_terminee.connect(
+            self.panneau_simulation.definir_capture_l515
         )
-        self.thread_xtion.pret.connect(self._xtion_pret)
-        self.thread_xtion.statut.connect(self.panneau_simulation.etat_xtion.setText)
-        self.thread_xtion.capture_terminee.connect(
-            self.panneau_simulation.definir_capture_xtion
-        )
-        self.thread_xtion.erreur.connect(self._xtion_echec)
-        self.thread_xtion.finished.connect(self._xtion_terminee)
-        self.thread_xtion.start()
+        self.thread_l515.erreur.connect(self._l515_echec)
+        self.thread_l515.finished.connect(self._l515_terminee)
+        self.thread_l515.start()
 
-    def _xtion_pret(self, message):
+    def _l515_pret(self, message):
         self.panneau_simulation.definir_camera_prete(True)
-        self.panneau_simulation.etat_xtion.setText(message)
+        self.panneau_simulation.etat_camera.setText(message)
         self.statusBar().showMessage(message)
 
-    def _arreter_xtion(self):
-        if self.thread_xtion is None or not self.thread_xtion.isRunning():
+    def _arreter_l515(self):
+        if self.thread_l515 is None or not self.thread_l515.isRunning():
             self.panneau_simulation.definir_camera_prete(False)
             return
         self.panneau_simulation.definir_camera_arret()
-        self.thread_xtion.requestInterruption()
+        self.thread_l515.requestInterruption()
 
-    def _xtion_terminee(self):
-        message = self._erreur_xtion or "Caméra déconnectée."
+    def _l515_terminee(self):
+        message = self._erreur_l515 or "Caméra déconnectée."
         self.panneau_simulation.definir_camera_prete(False)
-        if self.panneau_simulation.source.currentData() in {"xtion", "l515"}:
-            self.panneau_simulation.etat_xtion.setText(message)
+        if self.panneau_simulation.source.currentData() == "l515":
+            self.panneau_simulation.etat_camera.setText(message)
             self.statusBar().showMessage(message)
-        self._erreur_xtion = None
+        self._erreur_l515 = None
 
-    def _xtion_echec(self, message):
-        self._erreur_xtion = message
+    def _l515_echec(self, message):
+        self._erreur_l515 = message
         self.panneau_simulation.definir_camera_echec(message)
         self.statusBar().showMessage("Échec de la caméra")
         QMessageBox.critical(self, "Caméra indisponible", message)
 
-    def _capturer_xtion(self, nombre_images, roi):
-        if self.thread_xtion is None or not self.thread_xtion.isRunning():
+    def _capturer_l515(self, nombre_images, roi):
+        if self.thread_l515 is None or not self.thread_l515.isRunning():
             self.panneau_simulation.definir_camera_echec(
                 "La caméra n'est pas connectée."
             )
             return
-        if self.panneau_simulation.source.currentData() == "l515":
-            capture_demandee = self.thread_xtion.demander_capture(
-                nombre_images, roi
-            )
-        else:
-            capture_demandee = self.thread_xtion.demander_capture(nombre_images)
+        capture_demandee = self.thread_l515.demander_capture(nombre_images, roi)
         if not capture_demandee:
-            self.panneau_simulation.etat_xtion.setText(
+            self.panneau_simulation.etat_camera.setText(
                 "Une capture est déjà en cours."
             )
             return
         self.panneau_simulation.definir_capture_en_cours(True)
 
-    def _convertir_capture_xtion(self, profondeur, calibration, chemin):
-        self.panneau_simulation.definir_conversion_xtion(
-            True, "Extraction de l'objet et création du nuage PLY…"
-        )
-        self.thread_conversion_xtion = PointCloudConversionThread(
-            profondeur, calibration, chemin
-        )
-        self.thread_conversion_xtion.termine.connect(self._nuage_xtion_termine)
-        self.thread_conversion_xtion.erreur.connect(self._nuage_xtion_echec)
-        self.thread_conversion_xtion.start()
-
     def _fusionner_vues_l515(self, captures, chemin):
         if self.thread_fusion_l515 is not None and self.thread_fusion_l515.isRunning():
-            self.panneau_simulation.definir_conversion_xtion(
+            self.panneau_simulation.definir_fusion_en_cours(
                 False, "Une fusion L515 est déjà en cours."
             )
             return
         self.thread_fusion_l515 = L515FusionThread(captures, chemin)
         self.thread_fusion_l515.progression.connect(
-            self.panneau_simulation.etat_xtion.setText
+            self.panneau_simulation.etat_camera.setText
         )
-        self.thread_fusion_l515.termine.connect(self._nuage_xtion_termine)
-        self.thread_fusion_l515.erreur.connect(self._nuage_xtion_echec)
+        self.thread_fusion_l515.termine.connect(self._nuage_camera_termine)
+        self.thread_fusion_l515.erreur.connect(self._nuage_camera_echec)
         self.thread_fusion_l515.start()
 
     def _apercu_vues_l515(self, captures):
@@ -477,7 +455,7 @@ class MainWindow(QMainWindow):
             return
         self.thread_fusion_l515 = L515FusionThread(captures)
         self.thread_fusion_l515.progression.connect(
-            self.panneau_simulation.etat_xtion.setText
+            self.panneau_simulation.etat_camera.setText
         )
         self.thread_fusion_l515.nuage_termine.connect(
             self._afficher_apercu_nuage_l515
@@ -497,7 +475,7 @@ class MainWindow(QMainWindow):
             self._apercu_nuage_l515_echec(str(error))
             return
         self._apercu_l515_dialog.show()
-        self.panneau_simulation.etat_xtion.setText(
+        self.panneau_simulation.etat_camera.setText(
             f"Aperçu 3D prêt : {len(points)} points. "
             "La fenêtre montre l'objet isolé, sans texture couleur."
         )
@@ -508,13 +486,13 @@ class MainWindow(QMainWindow):
         )
         QMessageBox.critical(self, "Aperçu du nuage impossible", message)
 
-    def _nuage_xtion_termine(self, chemin):
-        self.panneau_simulation.definir_conversion_xtion(False)
-        self.panneau_simulation.charger_scan_xtion(chemin)
+    def _nuage_camera_termine(self, chemin):
+        self.panneau_simulation.definir_fusion_en_cours(False)
+        self.panneau_simulation.charger_scan_camera(chemin)
         self.statusBar().showMessage(f"Nuage caméra enregistré : {chemin}")
 
-    def _nuage_xtion_echec(self, message):
-        self.panneau_simulation.definir_conversion_xtion(False, message)
+    def _nuage_camera_echec(self, message):
+        self.panneau_simulation.definir_fusion_en_cours(False, message)
         self.statusBar().showMessage("Échec de l'extraction du nuage caméra")
         QMessageBox.critical(self, "Conversion impossible", message)
 
@@ -687,12 +665,12 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Zone chargée ({n} triangles) : {chemin}")
 
     def closeEvent(self, event):
-        if self.thread_xtion is not None and self.thread_xtion.isRunning():
+        if self.thread_l515 is not None and self.thread_l515.isRunning():
             event.ignore()
-            if not self._fermeture_apres_xtion:
-                self._fermeture_apres_xtion = True
-                self.thread_xtion.requestInterruption()
-                self.thread_xtion.finished.connect(self.close)
+            if not self._fermeture_apres_l515:
+                self._fermeture_apres_l515 = True
+                self.thread_l515.requestInterruption()
+                self.thread_l515.finished.connect(self.close)
             return
         if (
             self.thread_fusion_l515 is not None

@@ -141,10 +141,9 @@ class SimulationPanel(QWidget):
 
     simulation_demandee = Signal(object, object)
     scan_import_demandee = Signal(object)
-    xtion_demarrage_demandee = Signal(str, str)
-    xtion_arret_demandee = Signal()
-    xtion_capture_demandee = Signal(int, object)
-    xtion_conversion_demandee = Signal(object, object, str)
+    l515_demarrage_demandee = Signal()
+    l515_arret_demandee = Signal()
+    l515_capture_demandee = Signal(int, object)
     fusion_l515_demandee = Signal(object, str)
     apercu_l515_demandee = Signal(object)
     selection_cadrage_demandee = Signal(float)
@@ -235,9 +234,9 @@ class SimulationPanel(QWidget):
         self.groupe_fichier.setLayout(fichier_form)
         self.groupe_fichier.setVisible(False)
 
-        self.groupe_xtion = QGroupBox("Caméra RGB-D en direct")
-        xtion_layout = QVBoxLayout()
-        self.bouton_connecter = QPushButton("Connecter la Xtion")
+        self.groupe_l515 = QGroupBox("Intel RealSense L515")
+        l515_layout = QVBoxLayout()
+        self.bouton_connecter = QPushButton("Connecter la L515")
         self.bouton_deconnecter = QPushButton("Déconnecter")
         self.bouton_deconnecter.setEnabled(False)
         camera_actions = QHBoxLayout()
@@ -281,31 +280,29 @@ class SimulationPanel(QWidget):
         capture_form.addRow(self.bouton_capturer)
         self.bouton_convertir = QPushButton("Convertir la capture en nuage PLY…")
         self.bouton_convertir.setEnabled(False)
-        self.etat_xtion = QLabel(
+        self.etat_camera = QLabel(
             "La couleur du support importe peu : gardez une surface plane visible "
             "autour de l'objet pour que le fond soit séparé du nuage."
         )
-        self.etat_xtion.setWordWrap(True)
-        xtion_layout.addLayout(camera_actions)
-        xtion_layout.addLayout(apercus)
-        xtion_layout.addWidget(self.aide_roi_l515)
-        xtion_layout.addWidget(self.bouton_effacer_roi)
-        xtion_layout.addWidget(self.aide_vues_l515)
-        xtion_layout.addWidget(self.bouton_charger_captures)
-        xtion_layout.addWidget(self.bouton_effacer_vues)
-        xtion_layout.addLayout(capture_form)
-        xtion_layout.addWidget(self.bouton_apercu_nuage)
-        xtion_layout.addWidget(self.bouton_convertir)
-        xtion_layout.addWidget(self.etat_xtion)
-        self.groupe_xtion.setLayout(xtion_layout)
-        self.groupe_xtion.setVisible(False)
+        self.etat_camera.setWordWrap(True)
+        l515_layout.addLayout(camera_actions)
+        l515_layout.addLayout(apercus)
+        l515_layout.addWidget(self.aide_roi_l515)
+        l515_layout.addWidget(self.bouton_effacer_roi)
+        l515_layout.addWidget(self.aide_vues_l515)
+        l515_layout.addWidget(self.bouton_charger_captures)
+        l515_layout.addWidget(self.bouton_effacer_vues)
+        l515_layout.addLayout(capture_form)
+        l515_layout.addWidget(self.bouton_apercu_nuage)
+        l515_layout.addWidget(self.bouton_convertir)
+        l515_layout.addWidget(self.etat_camera)
+        self.groupe_l515.setLayout(l515_layout)
+        self.groupe_l515.setVisible(False)
         self._camera_prete = False
         self._capture_en_cours = False
-        self._conversion_en_cours = False
+        self._fusion_en_cours = False
         self._camera_demarrage = False
         self._camera_arret = False
-        self._capture_profondeur = None
-        self._capture_calibration = None
         self._captures_l515 = []
         self._captures_l515_roi_appliquee = []
         self._roi_capture_en_cours = None
@@ -369,7 +366,7 @@ class SimulationPanel(QWidget):
         layout.addWidget(source_group)
         layout.addWidget(self.camera_group)
         layout.addWidget(self.zone_group)
-        layout.addWidget(self.groupe_xtion)
+        layout.addWidget(self.groupe_l515)
         layout.addWidget(self.groupe_fichier)
         layout.addWidget(icp_group)
         layout.addWidget(self.bouton_simuler)
@@ -383,9 +380,9 @@ class SimulationPanel(QWidget):
 
         self.source.currentIndexChanged.connect(self._changer_source)
         self.bouton_parcourir.clicked.connect(self._choisir_scan)
-        self.bouton_connecter.clicked.connect(self._demarrer_xtion)
+        self.bouton_connecter.clicked.connect(self._demarrer_l515)
         self.bouton_deconnecter.clicked.connect(
-            lambda: self.xtion_arret_demandee.emit()
+            self.l515_arret_demandee.emit
         )
         self.bouton_capturer.clicked.connect(self._demander_capture_camera)
         self.bouton_effacer_roi.clicked.connect(self.apercu_profondeur.effacer_roi)
@@ -438,7 +435,7 @@ class SimulationPanel(QWidget):
         if self.source.currentData() == "simulation":
             self._demander_simulation()
             return
-        if self.source.currentData() in {"xtion", "l515"}:
+        if self.source.currentData() == "l515":
             return
         self.resultat.setText("")
         self.progression.setValue(0)
@@ -461,19 +458,12 @@ class SimulationPanel(QWidget):
             self.chemin_scan.setText(chemin)
 
     def _convertir_capture(self):
-        l515 = self.source.currentData() == "l515"
-        if l515:
-            if not self._captures_l515:
-                return
-        elif self._capture_profondeur is None or self._capture_calibration is None:
+        if self.source.currentData() != "l515" or not self._captures_l515:
             return
         chemin, _ = QFileDialog.getSaveFileName(
             self,
-            (
-                "Enregistrer le nuage multi-vue L515"
-                if l515 else "Enregistrer le nuage de points Xtion"
-            ),
-            "scan_l515.ply" if l515 else "scan_xtion.ply",
+            "Enregistrer le nuage multi-vue L515",
+            "scan_l515.ply",
             "Nuage de points PLY (*.ply)",
         )
         if not chemin:
@@ -481,29 +471,21 @@ class SimulationPanel(QWidget):
         if not os.path.splitext(chemin)[1]:
             chemin += ".ply"
         if os.path.splitext(chemin)[1].lower() != ".ply":
-            self.etat_xtion.setText("Choisissez une destination avec l'extension .ply.")
+            self.etat_camera.setText("Choisissez une destination avec l'extension .ply.")
             return
-        self._conversion_en_cours = True
+        self._fusion_en_cours = True
         self._mettre_a_jour_boutons()
-        if l515:
-            self.etat_xtion.setText(
-                f"Fusion de {len(self._captures_l515)} vues L515…"
-            )
-            try:
-                captures = self._captures_l515_pour_traitement()
-            except ValueError as error:
-                self._conversion_en_cours = False
-                self.etat_xtion.setText(str(error))
-                self._mettre_a_jour_boutons()
-                return
-            self.fusion_l515_demandee.emit(captures, chemin)
-        else:
-            self.etat_xtion.setText("Extraction de l'objet et création du nuage PLY…")
-            self.xtion_conversion_demandee.emit(
-                self._capture_profondeur.copy(),
-                self._capture_calibration.copy(),
-                chemin,
-            )
+        self.etat_camera.setText(
+            f"Fusion de {len(self._captures_l515)} vues L515…"
+        )
+        try:
+            captures = self._captures_l515_pour_traitement()
+        except ValueError as error:
+            self._fusion_en_cours = False
+            self.etat_camera.setText(str(error))
+            self._mettre_a_jour_boutons()
+            return
+        self.fusion_l515_demandee.emit(captures, chemin)
 
     def _demander_apercu_l515(self):
         if not self._captures_l515 or self._apercu_en_cours:
@@ -511,7 +493,7 @@ class SimulationPanel(QWidget):
         try:
             captures = self._captures_l515_pour_traitement()
         except ValueError as error:
-            self.etat_xtion.setText(str(error))
+            self.etat_camera.setText(str(error))
             return
         self.definir_apercu_en_cours(
             True, "Préparation de l'aperçu 3D du nuage capturé…"
@@ -520,27 +502,19 @@ class SimulationPanel(QWidget):
 
     def _changer_source(self):
         mode = self.source.currentData()
-        camera_live = mode in {"xtion", "l515"}
-        if self._source_precedente in {"xtion", "l515"} and mode != self._source_precedente:
+        camera_live = mode == "l515"
+        if self._source_precedente == "l515" and mode != "l515":
             if self._camera_prete or self._camera_demarrage:
-                self.xtion_arret_demandee.emit()
+                self.l515_arret_demandee.emit()
         self._source_precedente = mode
         simulation = mode == "simulation"
-        xtion = mode == "xtion"
         self.groupe_fichier.setVisible(mode == "fichier")
-        self.groupe_xtion.setVisible(camera_live)
-        self.groupe_xtion.setTitle(
-            "Caméra Xtion — OpenNI2"
-            if xtion else "Intel RealSense L515 — librealsense"
-        )
+        self.groupe_l515.setVisible(camera_live)
         self.aide_roi_l515.setVisible(mode == "l515")
         self.bouton_effacer_roi.setVisible(mode == "l515")
         self.aide_vues_l515.setVisible(mode == "l515")
         self.bouton_effacer_vues.setVisible(mode == "l515")
         self.bouton_charger_captures.setVisible(mode == "l515")
-        self.bouton_connecter.setText(
-            "Connecter la Xtion" if xtion else "Connecter la L515"
-        )
         self.bouton_simuler.setText(
             "Simuler la caméra et lancer l'ICP"
             if simulation else "Importer le scan et lancer l'ICP"
@@ -548,12 +522,9 @@ class SimulationPanel(QWidget):
         self._mettre_a_jour_boutons()
 
     def _demander_capture_camera(self):
-        roi = (
-            self.apercu_profondeur.roi
-            if self.source.currentData() == "l515" else None
-        )
+        roi = self.apercu_profondeur.roi
         self._roi_capture_en_cours = roi
-        self.xtion_capture_demandee.emit(self.nombre_images.value(), roi)
+        self.l515_capture_demandee.emit(self.nombre_images.value(), roi)
 
     def _selection_roi_modifiee(self, roi):
         if self.source.currentData() != "l515":
@@ -574,7 +545,7 @@ class SimulationPanel(QWidget):
         self._captures_l515_roi_appliquee.clear()
         self._mettre_a_jour_boutons()
         if self.source.currentData() == "l515":
-            self.etat_xtion.setText(
+            self.etat_camera.setText(
                 "Vues effacées. Sélectionnez une ROI puis capturez le premier angle."
             )
 
@@ -603,8 +574,8 @@ class SimulationPanel(QWidget):
         self._captures_l515 = captures
         self._captures_l515_roi_appliquee = [False] * len(captures)
         self.apercu_profondeur.effacer_roi()
-        self.afficher_apercu_xtion(None, captures[0][0])
-        self.etat_xtion.setText(
+        self.afficher_apercu_camera(None, captures[0][0])
+        self.etat_camera.setText(
             f"{len(captures)} capture(s) L515 chargée(s). "
             "Sélectionnez éventuellement la ROI sur l'aperçu profondeur, "
             "puis affichez le nuage 3D ou enregistrez le PLY."
@@ -626,18 +597,11 @@ class SimulationPanel(QWidget):
             captures.append((depth.copy(), calibration.copy()))
         return captures
 
-    def _demarrer_xtion(self):
+    def _demarrer_l515(self):
         self._camera_demarrage = True
-        mode = self.source.currentData()
-        self.etat_xtion.setText(
-            "Connexion à la caméra OpenNI…"
-            if mode == "xtion" else "Connexion à la RealSense L515…"
-        )
+        self.etat_camera.setText("Connexion à la RealSense L515…")
         self._mettre_a_jour_boutons()
-        self.xtion_demarrage_demandee.emit(
-            mode,
-            "",
-        )
+        self.l515_demarrage_demandee.emit()
 
     def definir_cadrage(self, roi, message):
         self._donnees_roi = roi
@@ -700,7 +664,7 @@ class SimulationPanel(QWidget):
         self.source.setEnabled(
             not self._en_cours
             and not self._capture_en_cours
-            and not self._conversion_en_cours
+            and not self._fusion_en_cours
             and not self._apercu_en_cours
         )
         l515 = mode == "l515"
@@ -720,7 +684,7 @@ class SimulationPanel(QWidget):
         self.bouton_simuler.setEnabled(
             self._modele_disponible and source_prete and not self._en_cours
         )
-        self.bouton_simuler.setVisible(mode not in {"xtion", "l515"})
+        self.bouton_simuler.setVisible(mode != "l515")
         self.bouton_effacer.setEnabled(self._scan_disponible and not self._en_cours)
         simulation_active = mode == "simulation"
         self.camera_group.setVisible(simulation_active)
@@ -728,8 +692,8 @@ class SimulationPanel(QWidget):
         self.camera_group.setEnabled(simulation_active and not self._en_cours)
         self.zone_group.setEnabled(simulation_active and not self._en_cours)
         self.groupe_fichier.setEnabled(mode == "fichier" and not self._en_cours)
-        camera_live = mode in {"xtion", "l515"}
-        self.groupe_xtion.setEnabled(
+        camera_live = mode == "l515"
+        self.groupe_l515.setEnabled(
             camera_live and not self._en_cours and not self._apercu_en_cours
         )
         self.bouton_effacer_cadrage.setEnabled(
@@ -749,52 +713,49 @@ class SimulationPanel(QWidget):
         )
         self.bouton_capturer.setEnabled(
             camera_live and self._camera_prete
-            and not self._capture_en_cours and not self._conversion_en_cours
+            and not self._capture_en_cours and not self._fusion_en_cours
             and not self._apercu_en_cours
-            and (not l515 or len(self._captures_l515) < self.MAX_VUES_L515)
+            and len(self._captures_l515) < self.MAX_VUES_L515
         )
         self.bouton_convertir.setEnabled(
-            camera_live and (
-                bool(self._captures_l515) if l515
-                else self._capture_profondeur is not None
-            )
-            and not self._conversion_en_cours and not self._en_cours
+            l515 and bool(self._captures_l515)
+            and not self._fusion_en_cours and not self._en_cours
             and not self._apercu_en_cours
         )
         self.bouton_apercu_nuage.setVisible(l515)
         self.bouton_apercu_nuage.setEnabled(
             l515 and bool(self._captures_l515)
-            and not self._capture_en_cours and not self._conversion_en_cours
+            and not self._capture_en_cours and not self._fusion_en_cours
             and not self._apercu_en_cours and not self._en_cours
         )
         self.apercu_profondeur.setEnabled(
             l515 and (self._camera_prete or bool(self._captures_l515))
-            and not self._capture_en_cours and not self._conversion_en_cours
+            and not self._capture_en_cours and not self._fusion_en_cours
             and not self._apercu_en_cours
         )
         self.bouton_charger_captures.setEnabled(
             l515 and not self._capture_en_cours
-            and not self._conversion_en_cours and not self._apercu_en_cours
+            and not self._fusion_en_cours and not self._apercu_en_cours
             and not self._en_cours
         )
         self.bouton_effacer_roi.setEnabled(
-            l515 and not self._capture_en_cours and not self._conversion_en_cours
+            l515 and not self._capture_en_cours and not self._fusion_en_cours
             and not self._apercu_en_cours
         )
         self.bouton_effacer_vues.setEnabled(
-            l515 and bool(self._captures_l515) and not self._conversion_en_cours
+            l515 and bool(self._captures_l515) and not self._fusion_en_cours
             and not self._apercu_en_cours
         )
         self.nombre_images.setEnabled(
             camera_live and self._camera_prete
-            and not self._capture_en_cours and not self._conversion_en_cours
+            and not self._capture_en_cours and not self._fusion_en_cours
             and not self._apercu_en_cours
         )
 
     def definir_apercu_en_cours(self, en_cours, message=None):
         self._apercu_en_cours = bool(en_cours)
         if message:
-            self.etat_xtion.setText(message)
+            self.etat_camera.setText(message)
         self._mettre_a_jour_boutons()
 
     def terminer_apercu_l515(self):
@@ -810,7 +771,7 @@ class SimulationPanel(QWidget):
 
     def definir_camera_arret(self):
         self._camera_arret = True
-        self.etat_xtion.setText("Déconnexion de la caméra…")
+        self.etat_camera.setText("Déconnexion de la caméra…")
         self._mettre_a_jour_boutons()
 
     def definir_camera_echec(self, message):
@@ -818,18 +779,18 @@ class SimulationPanel(QWidget):
         self._camera_demarrage = False
         self._camera_arret = False
         self._capture_en_cours = False
-        self.etat_xtion.setText(message)
+        self.etat_camera.setText(message)
         self._mettre_a_jour_boutons()
 
     def definir_capture_en_cours(self, en_cours):
         self._capture_en_cours = bool(en_cours)
         if en_cours:
-            self.etat_xtion.setText(
+            self.etat_camera.setText(
                 f"Capture de la vue : médiane de {self.nombre_images.value()} images…"
             )
         self._mettre_a_jour_boutons()
 
-    def afficher_apercu_xtion(self, rgb, depth_mm):
+    def afficher_apercu_camera(self, rgb, depth_mm):
         if rgb is None:
             self.apercu_rgb.setText("Flux couleur indisponible")
         else:
@@ -866,38 +827,29 @@ class SimulationPanel(QWidget):
             Qt.TransformationMode.SmoothTransformation,
         ))
 
-    def definir_capture_xtion(self, depth_mm, calibration):
-        self._capture_profondeur = np.asarray(depth_mm, dtype=np.float32).copy()
-        self._capture_calibration = dict(calibration)
+    def definir_capture_l515(self, depth_mm, calibration):
+        depth = np.asarray(depth_mm, dtype=np.float32)
         self._capture_en_cours = False
-        if self.source.currentData() == "l515":
-            self._captures_l515.append((
-                self._capture_profondeur.copy(),
-                self._capture_calibration.copy(),
-            ))
-            self._captures_l515_roi_appliquee.append(
-                self._roi_capture_en_cours is not None
-            )
-            self._roi_capture_en_cours = None
-            self.etat_xtion.setText(
-                f"Vue {len(self._captures_l515)}/{self.MAX_VUES_L515} capturée. "
-                "Déplacez la caméra vers un angle proche avec une zone commune, "
-                "puis capturez la vue suivante."
-            )
-        else:
-            self.etat_xtion.setText(
-                "Capture stabilisée par médiane. Vérifiez la profondeur puis extrayez l'objet en PLY."
-            )
+        self._captures_l515.append((depth, dict(calibration)))
+        self._captures_l515_roi_appliquee.append(
+            self._roi_capture_en_cours is not None
+        )
+        self._roi_capture_en_cours = None
+        self.etat_camera.setText(
+            f"Vue {len(self._captures_l515)}/{self.MAX_VUES_L515} capturée. "
+            "Déplacez la caméra vers un angle proche avec une zone commune, "
+            "puis capturez la vue suivante."
+        )
         self._mettre_a_jour_boutons()
 
-    def definir_conversion_xtion(self, en_cours, message=None):
-        self._conversion_en_cours = bool(en_cours)
+    def definir_fusion_en_cours(self, en_cours, message=None):
+        self._fusion_en_cours = bool(en_cours)
         if message:
-            self.etat_xtion.setText(message)
+            self.etat_camera.setText(message)
         self._mettre_a_jour_boutons()
 
-    def charger_scan_xtion(self, chemin):
-        self._conversion_en_cours = False
+    def charger_scan_camera(self, chemin):
+        self._fusion_en_cours = False
         self.chemin_scan.setText(chemin)
         self.unite_scan.setCurrentIndex(self.unite_scan.findData("m"))
         self.source.setCurrentIndex(self.source.findData("fichier"))

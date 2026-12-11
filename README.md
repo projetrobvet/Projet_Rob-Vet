@@ -28,32 +28,13 @@ Dans l'application, chargez ou générez d'abord un modèle 3D, puis ouvrez l'on
 « Caméra + ICP » dans le panneau Outils. Cette simulation synthétique n'est pas
 calibrée sur une caméra réelle.
 
-Pour utiliser la Xtion Pro Live en direct, installez les bindings Python :
-
-```bash
-python -m pip install -r requirements-camera.txt
-```
-
-Installez aussi le runtime OpenNI2 et le pilote de capteur compatible Xtion
-(PrimeSense). Dans « Caméra + ICP », sélectionnez le mode « Caméra Xtion en
-direct », choisissez si nécessaire le dossier contenant `OpenNI2.dll` sous
-Windows ou `libOpenNI2.so` sous Linux, puis connectez la caméra. L'aperçu
-couleur et profondeur s'affiche séparément.
-Choisissez le nombre d'images, gardez la caméra et l'objet immobiles, puis
-cliquez sur « Capturer (médiane de profondeur) ». Les pixels instables et les
-mesures absentes sont écartés. « Convertir la capture en nuage PLY… » enregistre un nuage en
-mètres et le charge automatiquement dans le mode d'import; cliquez ensuite
-sur « Importer le scan et lancer l'ICP ».
-
-Pour utiliser l'Intel RealSense L515, qui n'utilise pas OpenNI, installez plutôt
-son wrapper librealsense :
+Pour utiliser l'Intel RealSense L515, installez son wrapper librealsense :
 
 ```bash
 python -m pip install -r requirements-camera-l515.txt
 ```
 
-La L515 utilise un capteur LiDAR et le SDK librealsense, contrairement à la Xtion
-qui utilise OpenNI. Sous Windows, installez aussi le [SDK RealSense 2.0 officiel
+Sous Windows, installez aussi le [SDK RealSense 2.0 officiel
 et ses pilotes](https://github.com/realsenseai/librealsense/blob/master/doc/distribution_windows.md).
 Le wrapper Python librealsense prend en charge les versions Python 3.10 à 3.14
 selon sa documentation actuelle. Branchez la L515 sur un port USB 3 et choisissez
@@ -62,21 +43,53 @@ communique elle-même avec la caméra via `pyrealsense2`. RealSense Viewer est
 facultatif et n'est pas utilisé par l'application. Celle-ci utilise les intrinsèques
 du flux de profondeur fournis par le SDK. La couleur du support n'est pas utilisée :
 une table en bois convient si sa surface est plane et visible autour de l'objet.
+Dans le scanner autonome `scan_l515.py`, le profil demandé privilégie la profondeur
+en 1024 × 768 à 30 i/s. La profondeur reste sur sa grille native; l'image couleur est
+alignée sur cette grille et l'aperçu est réduit à 640 × 480 pour l'interface. La ROI
+dessinée dans l'aperçu est remappée vers la résolution de profondeur, sans agrandir
+artificiellement les détails. La résolution réellement utilisée est affichée dans
+l'état de connexion. Le scanner essaie aussi les profils 640 × 480 puis 320 × 240,
+avec un flux couleur explicite. Si l'état indique 320 × 240 et USB 2.x, la connexion
+USB limite les profils disponibles : branchez la caméra directement sur un port USB
+3.x. Un connecteur USB-C ne garantit pas une liaison USB 3.x : le câble, le port,
+l'adaptateur ou le hub peuvent négocier en USB 2.x. Fiez-vous à la version USB
+inscrite dans le journal de l'application. L'aperçu peut être agrandi à l'écran,
+mais cela ne crée pas de détail 3D.
+Le scanner autonome peut aussi charger un enregistrement RealSense `.bag` contenant
+les flux synchronisés de couleur et de profondeur. La vidéo se lit à vitesse réelle :
+mets-la en pause, recule ou avance image par image. Ajuste la ROI et les paramètres
+d'isolation, puis clique sur « Traiter l'image en pause » pour ajouter uniquement
+l'image choisie à la liste de fusion. La ROI est mémorisée pour chaque image visitée
+sur laquelle tu l'as réglée, puis restaurée lorsque tu y reviens. Sur une nouvelle
+image, tu peux la repositionner manuellement. Si des captures existent déjà, le
+scanner propose de les remplacer ou de conserver les captures et d'ajouter les vues
+vidéo. Une vidéo MP4/AVI couleur seule ne contient pas la profondeur métrique
+nécessaire et n'est pas prise en charge par ce mode.
 Cadrez la banane avec un peu de table autour pour permettre la détection du plan,
 puis utilisez « Aperçu 3D du nuage capturé » pour contrôler l'objet isolé avant
 l'export PLY. Cet aperçu montre la géométrie des points, pas leur texture couleur.
 Pour construire un nuage plus complet, capturez chaque
 angle séparément : gardez la caméra immobile pendant la capture médiane, puis
-déplacez-la entre les captures en conservant une large surface commune avec la vue
-précédente. Gardez l'objet dans la ROI à chaque angle. Le bouton indique le nombre
-de vues enregistrées; « Effacer les vues L515 » recommence une série. La fusion
-recalibre les vues par géométrie et enregistre le PLY fusionné. Elle nécessite
-Open3D et peut échouer si le recouvrement est faible ou la forme trop symétrique.
+déplacez-la de 15 à 25° entre les prises en conservant une zone géométriquement
+distinctive commune. Une fois la pose calculée à partir de cette zone, la fusion
+ajoute toute la vue, y compris les parties nouvelles. Elle compare maintenant chaque
+vue dans les deux sens, accepte par défaut 15 % de recouvrement avec un minimum de
+correspondances et réessaie contre des vues déjà alignées si la voisine échoue. Si
+aucune zone commune ne permet d'estimer la pose, la vue est ignorée plutôt que placée
+au hasard. Pour une vidéo, marque une pause lorsque la caméra est immobile; le scanner
+médiane les dernières images seulement si leur profondeur reste stable. Les vues en
+mouvement sont traitées avec la dernière image seule et signalées. Gardez l'objet dans
+la ROI à chaque angle. La fusion nécessite Open3D; vérifie le journal pour confirmer
+le nombre de vues acceptées avant d'exporter. Une forme trop symétrique ou trop peu
+distinctive peut toujours rendre le recalage ambigu. Le bouton « Exporter .PLY »
+enregistre le résultat dans le dossier choisi.
 Chaque vue extrait l'objet par retrait géométrique du plan dominant puis conservation
 du plus grand amas 3D. Le fond doit donc fournir une surface plane détectable.
+Le résultat est un nuage de points de surface, pas un volume plein : le maillage
+Ball-Pivoting relie les surfaces observées, mais ne reconstitue pas les parties
+cachées.
 Des surfaces transparentes, très brillantes ou des mesures de profondeur discontinues
-peuvent dégrader le résultat. La prise en
-charge librealsense est distincte de celle de la Xtion/OpenNI; voir aussi la
+peuvent dégrader le résultat. Voir aussi la
 [documentation du wrapper Python](https://github.com/realsenseai/librealsense/tree/master/wrappers/python).
 si l'application tourne sous Windows, ne laissez pas `usbipd list` indiquer
 « Attached » pour la L515 : cela la réserve à WSL. Si l'application tourne dans WSL
@@ -153,57 +166,25 @@ Les images de profondeur doivent être accompagnées de leurs intrinsèques pour
 projetées correctement en 3D. Le script autonome
 `simulation caméra+ICP` fourni utilise `pyrealsense2` pour une RealSense D405;
 son profil de capture est configuré pour la D405; utilisez le mode intégré pour
-la Xtion ou la L515.
+la L515.
 
-Pipeline conseillée : (1) installer et tester le pilote Xtion/OpenNI2 ou
-librealsense/L515; (2) charger le modèle DICOM/3D et connecter la caméra; (3) cadrer la zone, capturer
+Pipeline conseillée : (1) installer et tester librealsense/L515; (2) charger le modèle DICOM/3D et connecter la caméra; (3) cadrer la zone, capturer
 une ou plusieurs images sans bouger la caméra, puis convertir en PLY; pour la L515,
 répéter la capture à plusieurs angles avec un large recouvrement avant de fusionner;
 (4) lancer
 l'ICP et vérifier visuellement le recouvrement, l'unité et les métriques. La
-conversion utilise les intrinsèques du SDK (ou, pour OpenNI, le champ de vision
-et le centre de l'image); elle ne remplace pas une calibration validée. Un faible
+conversion utilise les intrinsèques du SDK; elle ne remplace pas une calibration
+validée. Un faible
 recouvrement, une unité incorrecte ou une géométrie symétrique peut produire un
 recalage ambigu malgré un score apparemment acceptable. Ces résultats ne sont
 pas une validation médicale.
-
-Sous Ubuntu WSL, installez le runtime OpenNI2 et les modules PrimeSense/Xtion :
-
-```bash
-sudo apt update
-sudo apt install libopenni2-0 libopenni2-dev openni2-utils
-```
-
-Le paquet `libopenni2-0` fournit notamment le pilote OpenNI2 `libPS1080`.
-La caméra USB doit aussi être transmise depuis Windows avec `usbipd-win`.
-Installez-le côté Windows :
-
-```powershell
-winget install --interactive --exact dorssel.usbipd-win
-```
-
-Dans PowerShell administrateur, repérez le `BUSID` de la Xtion puis partagez-la :
-
-```powershell
-usbipd list
-usbipd bind --busid <BUSID>
-```
-
-Dans PowerShell normal, attachez-la à WSL :
-
-```powershell
-usbipd attach --wsl --busid <BUSID>
-```
-
-Sinon, utilisez un environnement Python Windows avec le runtime et le pilote
-Windows de la Xtion.
 
 Pour choisir la surface à scanner, orientez d'abord sa face vers la vue 3D, puis
 cliquez sur « Tracer un rectangle » et faites glisser le rectangle sur cette face.
 La surface sélectionnée est remplie en vert et délimitée par un contour vert foncé :
 il s'agit de la surface à scanner, pas d'une boîte en volume. La marge agrandit
 la surface sélectionnée autour du rectangle. « Effacer le cadrage » permet de
-revenir au modèle entier. Après la simulation, l'import ou la capture Xtion,
+revenir au modèle entier. Après la simulation ou l'import du scan,
 l'onglet central « Scan / superposition ICP » compare le scan au modèle recalé.
 
 Le menu « Paramètres > Rendu 3D » permet de choisir le rendu OpenGL matériel
