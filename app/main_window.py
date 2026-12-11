@@ -44,6 +44,8 @@ class MainWindow(QMainWindow):
         self.action_importer = fichier.addAction("Importer un dossier DICOM")
         action_stl = fichier.addAction("Ouvrir un modèle 3D")
         action_stl.triggered.connect(self._ouvrir_stl)
+        action_export = fichier.addAction("Exporter le modèle en STL...")
+        action_export.triggered.connect(self._exporter_stl)
         quitter = fichier.addAction("Quitter")
         quitter.triggered.connect(self.close)
         
@@ -372,3 +374,25 @@ class MainWindow(QMainWindow):
         thread = ApprocheThread(chemin_zone=zone, localisation=self.localisation, **p)
         thread.termine.connect(lambda _: self.panneau_robot.definir_en_cours(False))
         self._demarrer_robot(thread)
+
+    def _exporter_stl(self):
+        """Exporte le modèle affiché au format STL."""
+        zone = self.vue3d.zone
+        if zone is None:
+            self.statusBar().showMessage("Aucun modèle à exporter")
+            return
+        base = self.vue3d.chemin_modele
+        defaut = os.path.splitext(base)[0] + ".stl" if base else "modele.stl"
+        chemin, _ = QFileDialog.getSaveFileName(
+            self, "Exporter le modèle", defaut, "Modèle STL (*.stl)"
+        )
+        if not chemin:
+            return
+        if not os.path.splitext(chemin)[1]:
+            chemin += ".stl"
+        try:
+            zone.maillage.triangulate().save(chemin)
+        except Exception as e:
+            QMessageBox.critical(self, "Export impossible", str(e))
+            return
+        self.statusBar().showMessage(f"Modèle exporté : {chemin}")

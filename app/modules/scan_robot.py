@@ -65,7 +65,13 @@ class CameraL515:
         cfg.enable_stream(rs.stream.depth, 1024, 768, rs.format.z16, 30)
         cfg.enable_stream(rs.stream.color, 1280, 720, rs.format.rgb8, 30)
         profil = self.pipe.start(cfg)
-        self.echelle = profil.get_device().first_depth_sensor().get_depth_scale()
+        capteur = profil.get_device().first_depth_sensor()
+        self.echelle = capteur.get_depth_scale()
+        try:                                    # preset « portée courte » : mesure dès 25 cm environ
+            capteur.set_option(rs.option.visual_preset,
+                               float(int(rs.l500_visual_preset.short_range)))
+        except Exception:
+            pass
         self.align = rs.align(rs.stream.depth)
         for _ in range(30):                       # chauffe, auto-exposition
             self.pipe.wait_for_frames()
