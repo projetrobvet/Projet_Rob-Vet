@@ -1288,8 +1288,42 @@ class ScanL515App:
         right_col.pack(side=tk.RIGHT, fill=tk.Y)
         right_col.pack_propagate(False)
 
+        right_scrollbar = ttk.Scrollbar(right_col, orient=tk.VERTICAL)
+        right_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        right_canvas = tk.Canvas(
+            right_col,
+            width=404,
+            bg="#16181D",
+            highlightthickness=0,
+            yscrollcommand=right_scrollbar.set,
+        )
+        right_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        right_scrollbar.configure(command=right_canvas.yview)
+        right_content = ttk.Frame(right_canvas)
+        right_window = right_canvas.create_window((0, 0), window=right_content, anchor=tk.NW)
+
+        def update_right_scrollregion(_event=None):
+            right_canvas.configure(scrollregion=right_canvas.bbox("all"))
+
+        def resize_right_content(event):
+            right_canvas.itemconfigure(right_window, width=event.width)
+
+        def scroll_right(event):
+            widget = right_col.winfo_containing(event.x_root, event.y_root)
+            if widget is None:
+                return
+            parent = widget
+            while parent is not None and parent != right_col:
+                parent = parent.master
+            if parent == right_col:
+                right_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+        right_content.bind("<Configure>", update_right_scrollregion)
+        right_canvas.bind("<Configure>", resize_right_content)
+        self.root.bind_all("<MouseWheel>", scroll_right)
+
         # 1. Cadrage & Isolation
-        iso_card = ttk.Frame(right_col, style="Card.TFrame", padding=10)
+        iso_card = ttk.Frame(right_content, style="Card.TFrame", padding=10)
         iso_card.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(iso_card, text="1. Cadrage & Isolation de l'objet", style="Title.TLabel").pack(anchor=tk.W, pady=(0, 4))
         self.scale_z_min = self._add_slider(iso_card, "Profondeur Min (cm)", self.var_z_min, 22.0, 100.0, 1.0)
@@ -1308,7 +1342,7 @@ class ScanL515App:
         self.isolation_preview_button.pack(fill=tk.X)
 
         # 2. Captures
-        cap_card = ttk.Frame(right_col, style="Card.TFrame", padding=10)
+        cap_card = ttk.Frame(right_content, style="Card.TFrame", padding=10)
         cap_card.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
         ttk.Label(cap_card, text="2. Images à fusionner", style="Title.TLabel").pack(anchor=tk.W, pady=(0, 4))
         self.load_video_button = self._btn(cap_card, text="Charger une vidéo RealSense (.bag)",
@@ -1346,7 +1380,7 @@ class ScanL515App:
         self._btn(btn_list_col, text="Tout vider", command=self.vider_captures).pack(fill=tk.X)
 
         # 3. Fusion, CAD & Export
-        fus_card = ttk.Frame(right_col, style="Card.TFrame", padding=10)
+        fus_card = ttk.Frame(right_content, style="Card.TFrame", padding=10)
         fus_card.pack(fill=tk.X)
         ttk.Label(fus_card, text="3. Fusion, recalage CAD & Export .PLY", style="Title.TLabel").pack(anchor=tk.W, pady=(0, 4))
         self._add_slider(fus_card, "Résolution voxel (mm)", self.var_voxel, 0.3, 2.5, 0.05)
